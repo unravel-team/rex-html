@@ -17,6 +17,12 @@ const Writer = std.Io.Writer;
 const step_rows = 3;
 /// Tiles that stay in the terminal. The pane shows two at most.
 const max_tiles = 6;
+/// One press of + or - changes the zoom by this factor.
+const zoom_step = 1.25;
+const min_zoom = 0.25;
+const max_zoom = 4.0;
+/// Rows of the page that stay above a match that the viewer scrolls to.
+const match_margin = 3;
 /// How often the viewer looks for a changed file or a changed page.
 const watch_ms = 300;
 /// The cell size to assume when the terminal does not report one.
@@ -89,6 +95,43 @@ const Viewer = struct {
     watched_at: i64 = 0,
     /// A short message on the status line. The next key clears it.
     note: []const u8 = "",
+
+    /// The zoom that the user chose with + and -.
+    user_zoom: f64 = 1,
+
+    /// The text to find, the number of matches, and the current match.
+    query: Text = .{},
+    matches: u32 = 0,
+    match: u32 = 0,
+    /// After `/`, keys go to this text until Enter or Escape.
+    typing: bool = false,
+    entry: Text = .{},
+
+    /// A short text that the user types.
+    const Text = struct {
+        bytes: [96]u8 = undefined,
+        len: usize = 0,
+
+        fn slice(text: *const Text) []const u8 {
+            return text.bytes[0..text.len];
+        }
+
+        fn append(text: *Text, char: u21) void {
+            var encoded: [4]u8 = undefined;
+            const count = std.unicode.utf8Encode(char, &encoded) catch return;
+            if (text.len + count > text.bytes.len) return;
+            @memcpy(text.bytes[text.len..][0..count], encoded[0..count]);
+            text.len += count;
+        }
+
+        /// Remove the last character, which can be several bytes long.
+        fn removeLast(text: *Text) void {
+            while (text.len > 0) {
+                text.len -= 1;
+                if (text.bytes[text.len] & 0xc0 != 0x80) break;
+            }
+        }
+    };
 
     /// What tells one version of a file from the next.
     const Stamp = struct {
@@ -195,6 +238,7 @@ const Viewer = struct {
             else => return err,
         };
         try v.layout();
+        if (v.query.len != 0) try v.find(false);
     }
 
     fn handle(v: *Viewer, event: input.Event) !Action {
@@ -206,9 +250,20 @@ const Viewer = struct {
     }
 
     fn act(v: *Viewer, event: input.Event) !Action {
+        if (v.typing) return v.typeQuery(event);
         switch (event) {
             .char => |char| switch (char) {
                 'q' => return .quit,
+                '+', '=' => return v.setZoom(v.user_zoom * zoom_step),
+                '-' => return v.setZoom(v.user_zoom / zoom_step),
+                '0' => return v.setZoom(1),
+                '/' => {
+                    v.typing = true;
+                    v.entry.len = 0;
+                    return .redraw;
+                },
+                'n' => return v.nextMatch(1),
+                'N' => return v.nextMatch(-1),
                 'r' => {
                     try v.reload();
                     v.note = "reloaded";
@@ -224,6 +279,11 @@ const Viewer = struct {
             },
             .key => |key| switch (key) {
                 .interrupt => return .quit,
+                .escape => if (v.query.len != 0) {
+                    v.query.len = 0;
+                    try v.find(false);
+                    return .redraw;
+                },
                 .down => return v.scrollBy(step_rows),
                 .up => return v.scrollBy(-step_rows),
                 .page_down => return v.scrollBy(v.pageStep()),
@@ -245,6 +305,83 @@ const Viewer = struct {
             else => {},
         }
         return .none;
+    }
+
+    /// Keys while the user types the text to find.
+    fn typeQuery(v: *Viewer, event: input.Event) !Action {
+        switch (event) {
+            .char => |char| v.entry.append(char),
+            .key => |key| switch (key) {
+                .backspace => if (v.entry.len == 0) {
+                    v.typing = false;
+                } else v.entry.removeLast(),
+                .enter => {
+                    v.typing = false;
+                    v.query = v.entry;
+                    try v.find(true);
+                },
+                .escape, .interrupt => v.typing = false,
+                else => return .none,
+            },
+            else => return .none,
+        }
+        return .redraw;
+    }
+
+    /// Mark every match of the query in the page. With `go`, scroll to the
+    /// first match at or below the top of the pane.
+    fn find(v: *Viewer, go: bool) !void {
+        var arena: std.heap.ArenaAllocator = .init(v.ctx.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const args = try std.json.Stringify.valueAlloc(a, .{ .q = v.query.slice(), .from = v.cssTop() }, .{});
+        const Found = struct { count: u32, index: u32, y: ?f64 };
+        const found = try v.page.eval(Found, a, "return __rexhtml.find(q, from)", try a.dupeSentinel(u8, args, 0));
+        v.matches = found.count;
+        v.match = found.index;
+        // The marks change the pictures of the page.
+        v.dropTiles();
+        if (found.count == 0 and v.query.len != 0) v.note = "no match";
+        if (go) v.goTo(found.y);
+    }
+
+    fn nextMatch(v: *Viewer, step: i64) !Action {
+        if (v.matches == 0) return .none;
+        v.match = @intCast(@mod(@as(i64, v.match) + step, v.matches));
+        var buffer: [64]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const a = fixed.allocator();
+        const args = try std.fmt.allocPrintSentinel(a, "{{\"i\":{d}}}", .{v.match}, 0);
+        const css_top = try v.page.eval(?f64, a, "return __rexhtml.show(i)", args);
+        v.dropTiles();
+        v.goTo(css_top);
+        return .redraw;
+    }
+
+    /// Put a match near the top of the pane.
+    fn goTo(v: *Viewer, css_top: ?f64) void {
+        if (css_top) |y| v.top = @min(v.rowOf(y) -| match_margin, v.maxTop());
+    }
+
+    /// The page row that holds a CSS pixel position.
+    fn rowOf(v: *const Viewer, css_y: f64) u32 {
+        return render.toPixels(css_y, v.page.zoom) / v.cell_height;
+    }
+
+    /// The top of the pane as a CSS pixel position in the page.
+    fn cssTop(v: *const Viewer) f64 {
+        return @as(f64, @floatFromInt(v.top * v.cell_height)) / v.page.zoom;
+    }
+
+    fn setZoom(v: *Viewer, zoom: f64) !Action {
+        const next = std.math.clamp(zoom, min_zoom, max_zoom);
+        if (next == v.user_zoom) return .none;
+        // Keep the same part of the page at the top of the pane.
+        const place = v.cssTop();
+        v.user_zoom = next;
+        try v.layout();
+        v.top = @min(v.rowOf(place), v.maxTop());
+        return .redraw;
     }
 
     /// A page step keeps two rows of the last screen in view.
@@ -270,8 +407,10 @@ const Viewer = struct {
     /// Fit the page to the pane. Every tile is out of date after this.
     fn layout(v: *Viewer) !void {
         v.dropTiles();
-        const zoom = @as(f64, @floatFromInt(v.cell_height)) / reference_cell_height;
+        const zoom = v.user_zoom * @as(f64, @floatFromInt(v.cell_height)) / reference_cell_height;
         try v.page.layout(v.columns * v.cell_width, v.rows * v.cell_height, zoom);
+        // The marks of the matches do not move with the text.
+        if (v.matches != 0) try v.page.run("__rexhtml.mark()");
         v.page_changes = try v.page.changes();
         v.total_rows = (v.page.height + v.cell_height - 1) / v.cell_height;
         v.top = @min(v.top, v.maxTop());
@@ -297,14 +436,20 @@ const Viewer = struct {
     fn status(v: *Viewer, w: *Writer) !void {
         var buffer: [512]u8 = undefined;
         var line: Writer = .fixed(&buffer);
-        const name = std.fs.path.basename(v.path);
-        if (v.maxTop() == 0) {
-            line.print(" {s}  all", .{name}) catch {};
+        if (v.typing) {
+            line.print(" /{s}\u{2588}", .{v.entry.slice()}) catch {};
         } else {
-            line.print(" {s}  {d}%", .{ name, @as(u64, v.top) * 100 / v.maxTop() }) catch {};
+            line.print(" {s}  ", .{std.fs.path.basename(v.path)}) catch {};
+            if (v.maxTop() == 0) {
+                line.writeAll("all") catch {};
+            } else {
+                line.print("{d}%", .{@as(u64, v.top) * 100 / v.maxTop()}) catch {};
+            }
+            if (v.user_zoom != 1) line.print("  zoom {d:.0}%", .{v.user_zoom * 100}) catch {};
+            if (v.matches != 0) line.print("  /{s} {d} of {d}", .{ v.query.slice(), v.match + 1, v.matches }) catch {};
+            if (v.note.len != 0) line.print("  {s}", .{v.note}) catch {};
+            line.writeAll("  q quit") catch {};
         }
-        if (v.note.len != 0) line.print("  {s}", .{v.note}) catch {};
-        line.writeAll("  q quit") catch {};
         const text = line.buffered();
         const width = v.terminal.size().columns;
         // The name can hold characters of several bytes. Cut by bytes only

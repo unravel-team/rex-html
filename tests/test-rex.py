@@ -93,6 +93,9 @@ class Pane:
     def key(self, *keys):
         self.lab.call("send-key", "-s", self.session, "-b", self.block, *keys)
 
+    def type(self, text):
+        self.lab.call("send", "-s", self.session, "-b", self.block, text)
+
     def capture(self):
         return self.lab.call("capture", "-s", self.session, "-b", self.block, "--format=vt", check=False)
 
@@ -175,6 +178,58 @@ def test_scroll(pane, first):
     pane.wait("the up arrow scrolls", lambda s: s.rows and s.rows[0][1] == 0)
 
 
+def test_zoom(pane):
+    pane.key("shift+g")
+    pane.wait("G goes to the bottom", lambda s: s.rows and s.rows[0][1] == 159 % (ROWS - 1))
+    # At 125% the page is 3750 pixels, or 235 rows. Page row 159 shows the
+    # CSS position 2544, which is then at row 198. 198 = 6 * 29 + 24.
+    pane.key("shift+=")
+    pane.wait("+ zooms in", lambda s: "zoom 125%" in s.status and s.rows and s.rows[0][1] == 24)
+    pane.key("-")
+    # Row 198 shows the CSS position 2534, which is in row 158 at 100%.
+    pane.wait("- zooms out", lambda s: "zoom" not in s.status and s.rows and s.rows[0][1] == 158 % (ROWS - 1))
+    pane.key("-")
+    pane.wait("- zooms out again", lambda s: "zoom 80%" in s.status)
+    pane.key("0")
+    pane.wait("0 resets the zoom", lambda s: "zoom" not in s.status)
+    pane.key("g")
+    pane.wait("g goes to the top", lambda s: s.rows and s.rows[0][1] == 0)
+
+
+def test_find(pane):
+    before = pane.screen()
+    pane.key("/")
+    pane.wait("/ opens the find line", lambda s: s.status.startswith("/"))
+    pane.type("TOTALx")
+    pane.key("backspace")
+    pane.type("s")
+    pane.wait("the find line shows the text", lambda s: s.status.startswith("/TOTALs"))
+    pane.key("enter")
+    # The first match is the link at 200 pixels: row 12, less a margin of 3.
+    first = pane.wait("Enter finds the first match", lambda s: "/TOTALs 1 of 2" in s.status and s.rows and s.rows[0][1] == 9)
+    if {image for image, _, _ in first.rows} & {image for image, _, _ in before.rows}:
+        fail("the pane shows pictures from before the find marks")
+    pane.key("n")
+    # The second match is the heading at 2400 pixels: row 150, less 3, is
+    # row 2 of the sixth tile.
+    pane.wait("n goes to the next match", lambda s: "/TOTALs 2 of 2" in s.status and s.rows and s.rows[0][1] == 147 % (ROWS - 1))
+    pane.key("n")
+    pane.wait("n wraps to the first match", lambda s: "/TOTALs 1 of 2" in s.status and s.rows and s.rows[0][1] == 9)
+    pane.key("shift+n")
+    pane.wait("N goes to the previous match", lambda s: "/TOTALs 2 of 2" in s.status)
+    pane.key("esc")
+    pane.wait("Escape removes the marks", lambda s: "/TOTALs" not in s.status)
+    pane.key("/")
+    pane.type("zebra")
+    pane.key("enter")
+    pane.wait("a text that is absent", lambda s: "no match" in s.status)
+    pane.key("/")
+    pane.key("esc")
+    pane.wait("Escape leaves the find line", lambda s: s.status.startswith("table.html"))
+    pane.key("g")
+    pane.wait("g goes to the top", lambda s: s.rows and s.rows[0][1] == 0)
+
+
 def shorter(source, height):
     """The fixture page, cut to `height` pixels."""
     return (source.replace("height: 3000px", "height: %dpx" % height)
@@ -251,6 +306,8 @@ def main():
         lab.start()
         pane, first = test_placeholders(lab, fixtures)
         test_scroll(pane, first)
+        test_zoom(pane)
+        test_find(pane)
         test_quit(pane)
         test_reload(lab, fixtures)
         test_page_changes(lab)

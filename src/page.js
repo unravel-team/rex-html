@@ -5,7 +5,7 @@
 // functions of window.__rexhtml. All positions are in CSS pixels from the
 // top left corner of the page.
 (() => {
-  const rh = (window.__rexhtml = { changes: 0, ranges: [] });
+  const rh = (window.__rexhtml = { changes: 0, ranges: [], current: 0 });
 
   rh.height = () => Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
 
@@ -40,15 +40,39 @@
     return { kind: "url", url: url.href };
   };
 
-  const highlight = (name, ranges) => {
-    if (!window.CSS || !CSS.highlights) return;
-    if (ranges.length) CSS.highlights.set(name, new Highlight(...ranges));
-    else CSS.highlights.delete(name);
+  // The marks of the matches: one box for each line of each match, above
+  // the page. The boxes are part of the document, so each snapshot holds
+  // them. They take no clicks.
+  const marks = document.createElement("div");
+  marks.style.cssText = "position:absolute;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483647";
+
+  // Draw the marks again. The viewer calls this after each change of the
+  // page layout, because the boxes do not move with the text.
+  rh.mark = () => {
+    const boxes = [];
+    rh.ranges.forEach((range, index) => {
+      const look = index === rh.current ? "background:rgba(255,120,0,.5);outline:2px solid #ff6a00" : "background:rgba(255,205,0,.4)";
+      for (const rect of range.getClientRects()) {
+        const box = document.createElement("div");
+        box.style.cssText = `position:absolute;left:${rect.left + window.scrollX}px;top:${rect.top + window.scrollY}px;width:${rect.width}px;height:${rect.height}px;${look}`;
+        boxes.push(box);
+      }
+    });
+    marks.replaceChildren(...boxes);
+    if (boxes.length && !marks.isConnected) document.documentElement.appendChild(marks);
+    if (!boxes.length) marks.remove();
+  };
+
+  const position = (index) => {
+    const range = rh.ranges[index];
+    return range ? top(range.getBoundingClientRect()) : null;
   };
 
   // Find every place where the text occurs, without regard to case. A
   // match can cross element borders, for example "a <b>bold</b> word".
-  rh.find = (query) => {
+  // The first match at or below `from` becomes the current match. Returns
+  // the number of matches, and the current match with its top edge.
+  rh.find = (query, from) => {
     rh.ranges = [];
     const needle = query.toLowerCase();
     if (needle && document.body) {
@@ -83,29 +107,22 @@
         rh.ranges.push(range);
       }
     }
-    highlight("rexhtml-find", rh.ranges);
-    highlight("rexhtml-current", []);
-    return rh.ranges.length;
+    rh.current = Math.max(0, rh.ranges.findIndex((range) => top(range.getBoundingClientRect()) >= from));
+    rh.mark();
+    return { count: rh.ranges.length, index: rh.current, y: position(rh.current) };
   };
 
-  // Mark one match as the current one and return its top edge.
+  // Make one match the current one and return its top edge.
   rh.show = (index) => {
-    const range = rh.ranges[index];
-    if (!range) return null;
-    highlight("rexhtml-current", [range]);
-    return top(range.getBoundingClientRect());
+    rh.current = index;
+    rh.mark();
+    return position(index);
   };
-
-  const style = document.createElement("style");
-  style.textContent =
-    "::highlight(rexhtml-find){background-color:#ffe066;color:#000}" +
-    "::highlight(rexhtml-current){background-color:#ff8c1a;color:#000}";
-  document.documentElement.appendChild(style);
 
   // Count the changes that the page makes to itself, so that the viewer
-  // can draw a page again after its scripts change it. The observer starts
-  // last, so it does not count the style element above.
-  new MutationObserver(() => {
-    rh.changes += 1;
+  // can draw a page again after its scripts change it. The marks above
+  // are not a change of the page.
+  new MutationObserver((records) => {
+    if (records.some((record) => record.target !== marks && !(record.target === document.documentElement && [...record.addedNodes, ...record.removedNodes].every((node) => node === marks)))) rh.changes += 1;
   }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
 })();

@@ -121,6 +121,11 @@ pub const Page = struct {
         };
     }
 
+    /// Run a JavaScript function body in the page and drop what it returns.
+    pub fn run(page: *Page, body: [:0]const u8) Error!void {
+        rh_free(rh_eval(page.view, body, null) orelse return error.WebKit);
+    }
+
     /// A PNG of the rows y .. y+height at the full page width.
     pub fn snapshot(page: *Page, a: Allocator, y: u32, height: u32) Error![]u8 {
         var png: ?[*]u8 = null;
@@ -241,12 +246,38 @@ test "the page script reads text, links and matches" {
     const blank = try page.eval(Click, a, "return __rexhtml.click(x, y)", "{\"x\":500,\"y\":1500}");
     try std.testing.expectEqualStrings("none", blank.kind);
 
-    try std.testing.expectEqual(2, try page.eval(u32, a, "return __rexhtml.find(q)", "{\"q\":\"TOTALS\"}"));
-    // The second match is the heading at 2400. Its text starts a few pixels
-    // lower, by an amount that the font decides.
-    const match = try page.eval(f64, a, "return __rexhtml.show(1)", null);
-    try std.testing.expect(match >= 2400 and match < 2430);
-    try std.testing.expectEqual(0, try page.eval(u32, a, "return __rexhtml.find(q)", "{\"q\":\"absent\"}"));
+    const heading = try page.snapshot(a, 2400, 100);
+    const link_area = try page.snapshot(a, 200, 48);
+    const Found = struct { count: u32, index: u32, y: ?f64 };
+    const upper = try page.eval(Found, a, "return __rexhtml.find(q, from)", "{\"q\":\"TOTALS\",\"from\":0}");
+    try std.testing.expectEqual(2, upper.count);
+    try std.testing.expectEqual(0, upper.index);
+    try std.testing.expect(upper.y.? >= 200 and upper.y.? < 230);
+    // From 300 pixels down, the first match is the heading at 2400. Its
+    // text starts a few pixels lower, by an amount that the font decides.
+    const lower = try page.eval(Found, a, "return __rexhtml.find(q, from)", "{\"q\":\"totals\",\"from\":300}");
+    try std.testing.expectEqual(1, lower.index);
+    try std.testing.expect(lower.y.? >= 2400 and lower.y.? < 2430);
+    // The marks are part of the next picture, with no wait. The current
+    // match and the other match have marks of two colors.
+    const heading_current = try page.snapshot(a, 2400, 100);
+    try std.testing.expect(!std.mem.eql(u8, heading, heading_current));
+    try std.testing.expect(!std.mem.eql(u8, link_area, try page.snapshot(a, 200, 48)));
+    const first = try page.eval(f64, a, "return __rexhtml.show(0)", null);
+    try std.testing.expect(first >= 200 and first < 230);
+    const heading_other = try page.snapshot(a, 2400, 100);
+    try std.testing.expect(!std.mem.eql(u8, heading, heading_other));
+    try std.testing.expect(!std.mem.eql(u8, heading_current, heading_other));
+    // "North" and "120" are in two table cells. A match can cross them.
+    try std.testing.expectEqual(1, (try page.eval(Found, a, "return __rexhtml.find(q, from)", "{\"q\":\"north120\",\"from\":0}")).count);
+    // A text that is absent removes the marks. Marks are not page changes.
+    const absent = try page.eval(Found, a, "return __rexhtml.find(q, from)", "{\"q\":\"absent\",\"from\":0}");
+    try std.testing.expectEqual(0, absent.count);
+    try std.testing.expectEqual(null, absent.y);
+    try std.testing.expectEqualSlices(u8, heading, try page.snapshot(a, 2400, 100));
+    try std.testing.expectEqualSlices(u8, link_area, try page.snapshot(a, 200, 48));
+    pump(0.05);
+    try std.testing.expectEqual(0, try page.changes());
 }
 
 test "a short page fills its window, and fit cuts it to its content" {

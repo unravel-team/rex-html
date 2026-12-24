@@ -40,9 +40,15 @@ pub const Topic = enum {
             \\  j, k, arrows   Scroll down and up.
             \\  space, b       Scroll one page down and up.
             \\  g, G           Go to the top and to the bottom.
+            \\  +, -, 0        Zoom in, zoom out, and reset the zoom.
+            \\  /              Find text. Type the text, then press Enter.
+            \\  n, N           Go to the next and to the previous match.
+            \\  Escape         Remove the find marks.
+            \\  r              Load the file again.
             \\  q              Close the viewer.
             \\
             \\The mouse wheel scrolls.
+            \\The viewer loads the file again when the file changes.
             \\
             \\Options:
             \\  -h, --help     Show this help.
