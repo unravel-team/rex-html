@@ -19,7 +19,7 @@ doctor: ## Diagnose Zig, Git, Python and Rex; no host tools are installed
 	@zig version
 
 .PHONY: init
-init: ## Validate the dependency-free project; no installation or configuration needed
+init: ## Compile the project; no installation or configuration needed
 	@zig build check
 
 .PHONY: check-format
@@ -38,11 +38,11 @@ format: ## Format Zig source and package metadata
 	@zig fmt build.zig build.zig.zon src
 
 .PHONY: test-unit
-test-unit: ## Run Zig unit tests and executable CLI contracts
+test-unit: ## Run Zig unit tests, executable CLI contracts and the installer test
 	@zig build test
 
 .PHONY: test
-test: test-unit ## Run default tests with Zig's built-in runner
+test: test-unit ## Run default tests; they need WebKit and no Rex
 
 .PHONY: test-rex
 test-rex: ## Run the viewer in a pane of a private Rex server; needs rex on PATH
@@ -69,7 +69,7 @@ uninstall: ## Remove only the installed rex-html executable without building
 	@rm -f -- "$(BINDIR)/rex-html"
 
 .PHONY: ci
-ci: check test ## Run all checks and tests; no third-party dependencies to audit
+ci: check test ## Run checks and default tests; no third-party dependencies to audit
 
 .PHONY: dev
 dev: ## Run the CLI in development mode; pass ARGS='--version' to select an option
@@ -77,7 +77,7 @@ dev: ## Run the CLI in development mode; pass ARGS='--version' to select an opti
 
 .PHONY: clean
 clean: ## Remove generated executable artifacts
-	@rm -rf -- bin zig-out
+	@rm -rf -- bin zig-out dist
 
 .PHONY: clean-cache
 clean-cache: ## Remove only project compilation cache; refuse symlinks and preserve global cache
@@ -97,13 +97,11 @@ minor: ## Bump minor in VERSION without committing
 	@$(VERSION_SCRIPT) minor
 
 .PHONY: release
-release: ## Build clean standalone repository, then create a local annotated release tag
+release: ## Build with gates from clean committed source, then write the archive and SHA256SUMS to dist/
 	@root=$$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Release requires standalone Git repository."; exit 2; }; \
 	[ "$$root" = "$$(pwd -P)" ] || { echo "Release must run from standalone project root."; exit 2; }; \
 	if [ -n "$$(git status --porcelain --untracked-files=all)" ]; then echo "Release requires clean committed state."; exit 2; fi; \
 	$(VERSION_SCRIPT) build-version >/dev/null
 	@$(MAKE) --no-print-directory build
 	@if [ -n "$$(git status --porcelain --untracked-files=all)" ]; then echo "Build changed release state."; exit 2; fi
-	@version=$$($(VERSION_SCRIPT) build-version) || exit 2; tag="v$$version"; \
-	if git rev-parse --verify --quiet "refs/tags/$$tag" >/dev/null; then echo "$$tag already exists."; exit 2; fi; \
-	git tag --annotate "$$tag" --message "Release $$tag"
+	@version=$$($(VERSION_SCRIPT) build-version) || exit 2; scripts/package.sh "$$version"

@@ -69,6 +69,12 @@ pub fn build(b: *std.Build) void {
     cli_check.addDirectoryArg(b.path("tests/fixtures"));
     tests.dependOn(&cli_check.step);
 
+    // The installer, with a release directory on this machine. No network.
+    const install_check = b.addSystemCommand(&.{"bash"});
+    install_check.addFileArg(b.path("tests/test-install.sh"));
+    install_check.addFileArg(b.path("install.sh"));
+    tests.dependOn(&install_check.step);
+
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run the CLI; pass arguments after --").dependOn(&run.step);
