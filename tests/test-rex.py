@@ -98,6 +98,11 @@ class Pane:
         payload = {"x": column, "y": row, "button": "left", "action": "press"}
         self.lab.api("block.event", dict(self.target, event={"type": "mouse", "payload": payload}))
 
+    def wheel(self, delta):
+        """Turn the wheel over the pane. A positive delta scrolls down."""
+        payload = {"x": 5, "y": 5, "delta_y": delta}
+        self.lab.api("block.event", dict(self.target, event={"type": "wheel", "payload": payload}))
+
     def type(self, text):
         self.lab.call("send", "-s", self.session, "-b", self.block, text)
 
@@ -177,6 +182,10 @@ def test_scroll(pane, first):
     pane.wait("space scrolls one page", lambda s: s.rows and s.rows[0][1] == ROWS - 3)
     pane.key("b")
     pane.wait("b scrolls one page back", lambda s: s.rows and s.rows[0][1] == 0)
+    pane.wheel(1)
+    pane.wait("the wheel scrolls down", lambda s: s.rows and s.rows[0][1] == 3)
+    pane.wheel(-1)
+    pane.wait("the wheel scrolls up", lambda s: s.rows and s.rows[0][1] == 0)
     pane.key("down")
     pane.wait("the down arrow scrolls", lambda s: s.rows and s.rows[0][1] == 3)
     pane.key("up")

@@ -220,7 +220,9 @@ const Viewer = struct {
                 redraw = true;
             }
             if (try v.watch()) redraw = true;
-            if (redraw) try v.paint();
+            if (redraw) {
+                try v.paint();
+            } else if (bytes.len == 0) try v.prefetch();
         }
     }
 
@@ -561,6 +563,23 @@ const Viewer = struct {
         try kitty.transmit(w, id, png, v.columns, rows);
         try v.tiles.put(gpa, number, id);
         return id;
+    }
+
+    /// While the user does nothing, send the tile below the pane, then the
+    /// tile above it, so that the next scroll step has its picture.
+    fn prefetch(v: *Viewer) !void {
+        if (v.total_rows == 0) return;
+        const first = v.top / v.rows;
+        const last = @min(v.top + v.rows - 1, v.total_rows - 1) / v.rows;
+        const count = (v.total_rows + v.rows - 1) / v.rows;
+        const wanted = [_]?u32{ if (last + 1 < count) last + 1 else null, if (first > 0) first - 1 else null };
+        for (wanted) |candidate| {
+            const number = candidate orelse continue;
+            if (v.tiles.contains(number)) continue;
+            v.out.clearRetainingCapacity();
+            _ = try v.tile(&v.out.writer, number);
+            return v.terminal.write(v.out.written());
+        }
     }
 
     /// Remove the tile that is farthest from the pane.
