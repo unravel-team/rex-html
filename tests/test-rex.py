@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Unravel.tech, Vedang Manerikar
+"""Run rex-html view in a pane of a private Rex server and read the pane.
+
+  test-rex.py EXECUTABLE FIXTURE_DIR
+
+The script starts a Rex server of its own on a socket in a temporary
+directory, with an empty configuration file. It never reads the Rex
+configuration of the user and never touches a running Rex session. No Rex
+app is attached, so the script proves what the pane holds, not its pixels.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+PLACEHOLDER = "\U0010eeee"
+# The first marks of the Kitty graphics protocol. Mark N stands for row N.
+MARKS = [0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A, 0x034B, 0x034C,
+         0x0350, 0x0351, 0x0352, 0x0357, 0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
+         0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F]
+COLUMNS, ROWS = 100, 30
+# The private server has no app, so it reports cells of 8 by 16 pixels.
+CELL_WIDTH, CELL_HEIGHT = 8, 16
+
+
+def fail(message):
+    raise AssertionError(message)
+
+
+class Lab:
+    def __init__(self, exe):
+        self.exe = exe
+        self.rex = shutil.which("rex") or sys.exit("test-rex: rex is not on PATH. The test needs the Rex command-line tool.")
+        self.root = tempfile.mkdtemp(prefix="rex-html-lab-")
+        self.socket = "unix://" + os.path.join(self.root, "sock")
+        # No REX_ variable of the caller may point a command at a live server.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("REX_")}
+        self.env["REX_SERVER"] = self.socket
+        self.server = None
+
+    def call(self, *args, check=True):
+        done = subprocess.run([self.rex, "-S", self.socket, "--autostart=false", *args],
+                              capture_output=True, text=True, timeout=30, env=self.env)
+        if check and done.returncode != 0:
+            fail("rex %s failed: %s" % (" ".join(args[:3]), done.stderr.strip()))
+        return done.stdout
+
+    def api(self, method, payload):
+        return json.loads(self.call("api", "call", method, json.dumps(payload)) or "{}")
+
+    def start(self):
+        config = os.path.join(self.root, "init.lua")
+        open(config, "w").close()
+        log = open(os.path.join(self.root, "server.log"), "w")
+        self.server = subprocess.Popen(
+            [self.rex, "server", "run", "--listen", self.socket, "--state-dir", os.path.join(self.root, "state"),
+             "--config", config, "--restore=false"],
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=self.env)
+        deadline = time.time() + 15
+        while "terminal.shell" not in self.call("block", "types", check=False):
+            if time.time() > deadline or self.server.poll() is not None:
+                fail("the private Rex server did not start. See %s/server.log" % self.root)
+            time.sleep(0.2)
+
+    def stop(self):
+        if self.server and self.server.poll() is None:
+            self.server.terminate()
+            try:
+                self.server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.server.kill()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def view(self, label, path):
+        """Open a session whose one pane runs the viewer."""
+        created = json.loads(self.call("new", label, "--shell=none", "--json", "--", self.exe, "view", path))
+        return Pane(self, created["session_id"], created["initial_windows"][0]["block_ids"][0])
+
+
+class Pane:
+    def __init__(self, lab, session, block):
+        self.lab, self.session, self.block = lab, session, block
+        self.target = {"session_id": session, "block_id": block}
+        # With no app attached, a pane has no size until a client gives one.
+        lab.api("block.method", dict(self.target, method="resize", args={"columns": COLUMNS, "rows": ROWS}))
+
+    def key(self, *keys):
+        self.lab.call("send-key", "-s", self.session, "-b", self.block, *keys)
+
+    def capture(self):
+        return self.lab.call("capture", "-s", self.session, "-b", self.block, "--format=vt", check=False)
+
+    def closed(self):
+        blocks = self.lab.call("capture", "-s", self.session, "-b", self.block, check=False)
+        return blocks == ""
+
+    def screen(self):
+        return Screen(self.capture())
+
+    def wait(self, what, accept, seconds=5.0):
+        """Read the pane until `accept(screen)` holds. Return that screen."""
+        deadline = time.time() + seconds
+        while True:
+            screen = self.screen()
+            if accept(screen):
+                return screen
+            if time.time() > deadline:
+                fail("timeout: %s. The pane shows rows %r and status %r" % (what, screen.rows[:3], screen.status))
+            time.sleep(0.1)
+
+
+class Screen:
+    """What a capture says: per line, the image and the image row it shows."""
+
+    def __init__(self, text):
+        self.text = text
+        self.rows = []
+        self.status = ""
+        for line in text.split("\n"):
+            if PLACEHOLDER in line:
+                color = re.search(r"\x1b\[38;2;(\d+);(\d+);(\d+)m" + PLACEHOLDER, line)
+                image = (int(color[1]) << 16) | (int(color[2]) << 8) | int(color[3])
+                mark = ord(line[line.index(PLACEHOLDER) + 1])
+                self.rows.append((image, MARKS.index(mark), line.count(PLACEHOLDER)))
+            elif "\x1b[7m" in line:
+                self.status = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+
+
+def test_placeholders(lab, fixtures):
+    pane = lab.view("placeholders", os.path.join(fixtures, "table.html"))
+    screen = pane.wait("the viewer draws the page", lambda s: len(s.rows) == ROWS - 1)
+    if "_G" in screen.text:
+        fail("the capture holds raw graphics commands: %r" % screen.text[:200])
+    for index, (image, row, cells) in enumerate(screen.rows):
+        if (row, cells) != (index, COLUMNS):
+            fail("line %d shows image row %d in %d cells" % (index, row, cells))
+    if len({image for image, _, _ in screen.rows}) != 1:
+        fail("the first screen uses more than one image")
+    if not screen.status.startswith("table.html  0%"):
+        fail("status line is %r" % screen.status)
+    return pane, screen
+
+
+def test_scroll(pane, first):
+    pane.key("j")
+    moved = pane.wait("j scrolls three rows", lambda s: s.rows and s.rows[0][1] == 3)
+    if moved.rows == first.rows:
+        fail("the placeholder rows did not change after j")
+    # The last three lines now come from the next tile.
+    if moved.rows[-1][0] == moved.rows[0][0] or moved.rows[-1][1] != 2:
+        fail("the bottom of the pane does not show the second tile: %r" % (moved.rows[-4:],))
+    pane.key("k")
+    pane.wait("k scrolls back", lambda s: s.rows == first.rows)
+    pane.key("shift+g")
+    bottom = pane.wait("G goes to the bottom", lambda s: s.status.startswith("table.html  100%"))
+    # 3000 pixels are 188 rows of 16 pixels. The pane holds 29, so the last
+    # screen starts at page row 159, which is row 14 of the sixth tile.
+    if bottom.rows[0][1] != 159 % (ROWS - 1) or len(bottom.rows) != ROWS - 1:
+        fail("the bottom screen starts at image row %d" % bottom.rows[0][1])
+    pane.key("g")
+    pane.wait("g goes to the top", lambda s: s.rows and s.rows[0][1] == 0 and s.status.startswith("table.html  0%"))
+    pane.key("space")
+    pane.wait("space scrolls one page", lambda s: s.rows and s.rows[0][1] == ROWS - 3)
+    pane.key("b")
+    pane.wait("b scrolls one page back", lambda s: s.rows and s.rows[0][1] == 0)
+    pane.key("down")
+    pane.wait("the down arrow scrolls", lambda s: s.rows and s.rows[0][1] == 3)
+    pane.key("up")
+    pane.wait("the up arrow scrolls", lambda s: s.rows and s.rows[0][1] == 0)
+
+
+def test_quit(pane):
+    pane.key("q")
+    deadline = time.time() + 5
+    while not pane.closed():
+        if time.time() > deadline:
+            fail("q did not close the viewer")
+        time.sleep(0.1)
+
+
+def main():
+    exe, fixtures = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+    lab = Lab(exe)
+    try:
+        lab.start()
+        pane, first = test_placeholders(lab, fixtures)
+        test_scroll(pane, first)
+        test_quit(pane)
+    except AssertionError as error:
+        sys.exit("test-rex: " + str(error))
+    finally:
+        lab.stop()
+    print("test-rex: ok")
+
+
+if __name__ == "__main__":
+    main()

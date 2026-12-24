@@ -9,6 +9,7 @@ pub const default_width = 1200;
 
 pub const Topic = enum {
     top,
+    view,
     render,
     text,
 
@@ -20,6 +21,7 @@ pub const Topic = enum {
             \\Show HTML files as pictures in a terminal that knows Kitty graphics.
             \\
             \\Commands:
+            \\  view FILE               Show the page in this terminal.
             \\  render FILE --out PNG   Write a PNG of the full page.
             \\  text FILE               Print the visible text of the page.
             \\  version                 Print the version.
@@ -27,6 +29,23 @@ pub const Topic = enum {
             \\Options:
             \\  -h, --help     Show help for rex-html or for one command.
             \\  --version      Print the version.
+            \\
+            ,
+            .view =>
+            \\Usage: rex-html view FILE
+            \\
+            \\Show the page in this terminal. The terminal must know Kitty graphics.
+            \\
+            \\Keys:
+            \\  j, k, arrows   Scroll down and up.
+            \\  space, b       Scroll one page down and up.
+            \\  g, G           Go to the top and to the bottom.
+            \\  q              Close the viewer.
+            \\
+            \\The mouse wheel scrolls.
+            \\
+            \\Options:
+            \\  -h, --help     Show this help.
             \\
             ,
             .render =>
@@ -70,6 +89,7 @@ pub const Text = struct {
 pub const Command = union(enum) {
     help: Topic,
     version,
+    view: []const u8,
     render: Render,
     text: Text,
 };
@@ -97,6 +117,7 @@ pub fn parse(args: []const []const u8, problem: *Problem) Error!Command {
     if (eql(u8, name, "--version") or eql(u8, name, "version")) {
         return if (rest.len == 0) .version else error.InvalidArguments;
     }
+    if (eql(u8, name, "view")) return .{ .view = try parseFile(.view, "view needs a FILE.", rest, problem) orelse return .{ .help = .view } };
     if (eql(u8, name, "render")) return parseRender(rest, problem);
     if (eql(u8, name, "text")) return parseText(rest, problem);
     problem.message = "Unknown command.";
@@ -134,6 +155,17 @@ const Args = struct {
         return error.InvalidArguments;
     }
 };
+
+/// A command that takes one FILE and no options. Null means help.
+fn parseFile(topic: Topic, missing: []const u8, rest: []const []const u8, problem: *Problem) Error!?[]const u8 {
+    problem.topic = topic;
+    var args: Args = .{ .rest = rest, .problem = problem };
+    while (args.next()) |arg| {
+        if (isHelp(arg)) return null;
+        try args.positional(arg);
+    }
+    return args.file orelse args.fail(missing);
+}
 
 fn parseRender(rest: []const []const u8, problem: *Problem) Error!Command {
     problem.topic = .render;
@@ -204,6 +236,13 @@ test "unknown commands and options are refused" {
     try expectProblem(.top, "Unknown command.", &.{""});
     try expectProblem(.text, "Unknown option.", &.{ "text", "a.html", "--wide" });
     try expectProblem(.text, "Give one FILE only.", &.{ "text", "a.html", "b.html" });
+}
+
+test "view takes one file" {
+    try expectParse(.{ .view = "a.html" }, &.{ "view", "a.html" });
+    try expectParse(.{ .help = .view }, &.{ "view", "--help" });
+    try expectProblem(.view, "view needs a FILE.", &.{"view"});
+    try expectProblem(.view, "Unknown option.", &.{ "view", "a.html", "--json" });
 }
 
 test "render reads its options in any order" {

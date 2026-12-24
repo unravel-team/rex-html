@@ -10,12 +10,12 @@ export ZIG_LOCAL_CACHE_DIR
 override ZIG_LOCAL_CACHE_DIR := $(CURDIR)/.zig-cache
 
 .PHONY: help
-help: ## Show scaffold workflow targets
+help: ## Show workflow targets
 	@awk '/^[a-zA-Z0-9_-]+:.*##/ { printf "%-20s %s\n", substr($$1, 1, length($$1)-1), substr($$0, index($$0, "##") + 3) }' $(MAKEFILE_LIST)
 
 .PHONY: doctor
-doctor: ## Diagnose Zig and Git; no host tools are installed
-	@for tool in zig git; do command -v $$tool >/dev/null && echo "$$tool: found" || echo "$$tool: missing"; done
+doctor: ## Diagnose Zig, Git, Python and Rex; no host tools are installed
+	@for tool in zig git python3 rex; do command -v $$tool >/dev/null && echo "$$tool: found" || echo "$$tool: missing"; done
 	@zig version
 
 .PHONY: init
@@ -44,8 +44,13 @@ test-unit: ## Run Zig unit tests and executable CLI contracts
 .PHONY: test
 test: test-unit ## Run default tests with Zig's built-in runner
 
+.PHONY: test-rex
+test-rex: ## Run the viewer in a pane of a private Rex server; needs rex on PATH
+	@zig build
+	@python3 tests/test-rex.py zig-out/bin/rex-html tests/fixtures
+
 .PHONY: test-all
-test-all: test ## Run all available tests (no external suites yet)
+test-all: test test-rex ## Run all tests, with the private Rex server tests
 
 .PHONY: build
 build: check test ## Wait for gates, then build release-safe binary with commit-count version

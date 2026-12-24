@@ -3,6 +3,7 @@
 const std = @import("std");
 const cli = @import("cli.zig");
 const render = @import("render.zig");
+const view = @import("view.zig");
 const version = @import("build_options").version;
 
 const Io = std.Io;
@@ -14,7 +15,10 @@ const Failure = error{Failed};
 
 /// What each command needs from the process.
 pub const Context = struct {
+    /// Lives until the process ends. Nothing is freed one by one.
     a: Allocator,
+    /// For memory that a long-running command frees.
+    gpa: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
     out: *Io.Writer,
@@ -55,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     var err_buffer: [1024]u8 = undefined;
     var stdout = Io.File.Writer.initStreaming(.stdout(), init.io, &out_buffer);
     var stderr = Io.File.Writer.initStreaming(.stderr(), init.io, &err_buffer);
-    const ctx: Context = .{ .a = a, .io = init.io, .env = init.environ_map, .out = &stdout.interface, .err = &stderr.interface };
+    const ctx: Context = .{ .a = a, .gpa = init.gpa, .io = init.io, .env = init.environ_map, .out = &stdout.interface, .err = &stderr.interface };
 
     var problem: cli.Problem = .{};
     const command = cli.parse(args[1..], &problem) catch {
@@ -79,6 +83,7 @@ fn run(ctx: *const Context, command: cli.Command) !void {
     switch (command) {
         .help => |topic| try ctx.out.writeAll(topic.usage()),
         .version => try ctx.out.writeAll(version ++ "\n"),
+        .view => |file| try view.run(ctx, file),
         .render => |options| try renderPng(ctx, options),
         .text => |options| try printText(ctx, options),
     }
@@ -118,4 +123,7 @@ fn printText(ctx: *const Context, options: cli.Text) !void {
 test {
     _ = cli;
     _ = render;
+    _ = view;
+    _ = @import("input.zig");
+    _ = @import("kitty.zig");
 }
