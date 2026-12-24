@@ -10,8 +10,13 @@ pub const default_width = 1200;
 pub const Topic = enum {
     top,
     view,
+    open,
     render,
     text,
+    setup,
+    status,
+    remove,
+    skill,
 
     pub fn usage(topic: Topic) []const u8 {
         return switch (topic) {
@@ -22,8 +27,13 @@ pub const Topic = enum {
             \\
             \\Commands:
             \\  view FILE               Show the page in this terminal.
+            \\  open FILE               In Rex, show the page in a split beside this pane.
             \\  render FILE --out PNG   Write a PNG of the full page.
             \\  text FILE               Print the visible text of the page.
+            \\  setup                   Add the action "HTML: Open beside this pane" to Rex.
+            \\  status                  Report if the Rex action is installed.
+            \\  remove                  Remove the Rex action.
+            \\  skill show              Print the guide for agents.
             \\  version                 Print the version.
             \\
             \\Options:
@@ -57,6 +67,17 @@ pub const Topic = enum {
             \\  -h, --help     Show this help.
             \\
             ,
+            .open =>
+            \\Usage: rex-html open FILE
+            \\
+            \\In a Rex pane, open a split beside the pane and show the page there.
+            \\The command returns at once. In any other terminal, open is the same
+            \\as view.
+            \\
+            \\Options:
+            \\  -h, --help     Show this help.
+            \\
+            ,
             .render =>
             \\Usage: rex-html render FILE --out PNG [--width N] [--json]
             \\
@@ -76,6 +97,53 @@ pub const Topic = enum {
             \\
             \\Options:
             \\  --json         Print one JSON object: status, title, text.
+            \\  -h, --help     Show this help.
+            \\
+            ,
+            .setup =>
+            \\Usage: rex-html setup [--json]
+            \\
+            \\Add the action "HTML: Open beside this pane" (html_open) to Rex.
+            \\
+            \\setup writes rex_html.lua next to the Rex configuration file and adds
+            \\one line to init.lua. Rex reads its configuration from REX_CONFIG, then
+            \\from XDG_CONFIG_HOME/rex, then from ~/.config/rex. setup then runs
+            \\"rex config check". If the check fails, setup puts both files back.
+            \\The action binds no key.
+            \\
+            \\Options:
+            \\  --json         Print one JSON object: status, directory, action, changed_init.
+            \\  -h, --help     Show this help.
+            \\
+            ,
+            .status =>
+            \\Usage: rex-html status [--json]
+            \\
+            \\Report if the Rex action is installed. status changes nothing.
+            \\
+            \\Options:
+            \\  --json         Print one JSON object: status, directory, action_file, init_line.
+            \\                 status is installed, not_installed or incomplete.
+            \\  -h, --help     Show this help.
+            \\
+            ,
+            .remove =>
+            \\Usage: rex-html remove [--json]
+            \\
+            \\Remove rex_html.lua and the line that setup added to init.lua.
+            \\remove leaves a rex_html.lua that rex-html did not write.
+            \\
+            \\Options:
+            \\  --json         Print one JSON object: status, directory, removed_file, changed_init.
+            \\  -h, --help     Show this help.
+            \\
+            ,
+            .skill =>
+            \\Usage: rex-html skill show
+            \\
+            \\Print the guide that teaches an agent how to use rex-html.
+            \\
+            \\Options:
             \\  -h, --help     Show this help.
             \\
             ,
@@ -99,8 +167,14 @@ pub const Command = union(enum) {
     help: Topic,
     version,
     view: []const u8,
+    open: []const u8,
     render: Render,
     text: Text,
+    /// The value is true for --json.
+    setup: bool,
+    status: bool,
+    remove: bool,
+    skill_show,
 };
 
 /// Why `parse` failed: the command whose usage to show, and one line for
@@ -127,6 +201,17 @@ pub fn parse(args: []const []const u8, problem: *Problem) Error!Command {
         return if (rest.len == 0) .version else error.InvalidArguments;
     }
     if (eql(u8, name, "view")) return .{ .view = try parseFile(.view, "view needs a FILE.", rest, problem) orelse return .{ .help = .view } };
+    if (eql(u8, name, "open")) return .{ .open = try parseFile(.open, "open needs a FILE.", rest, problem) orelse return .{ .help = .open } };
+    if (eql(u8, name, "setup")) return .{ .setup = try parseJson(.setup, rest, problem) orelse return .{ .help = .setup } };
+    if (eql(u8, name, "status")) return .{ .status = try parseJson(.status, rest, problem) orelse return .{ .help = .status } };
+    if (eql(u8, name, "remove")) return .{ .remove = try parseJson(.remove, rest, problem) orelse return .{ .help = .remove } };
+    if (eql(u8, name, "skill")) {
+        problem.topic = .skill;
+        if (rest.len == 1 and isHelp(rest[0])) return .{ .help = .skill };
+        if (rest.len == 1 and eql(u8, rest[0], "show")) return .skill_show;
+        problem.message = "skill needs the word show.";
+        return error.InvalidArguments;
+    }
     if (eql(u8, name, "render")) return parseRender(rest, problem);
     if (eql(u8, name, "text")) return parseText(rest, problem);
     problem.message = "Unknown command.";
@@ -174,6 +259,21 @@ fn parseFile(topic: Topic, missing: []const u8, rest: []const []const u8, proble
         try args.positional(arg);
     }
     return args.file orelse args.fail(missing);
+}
+
+/// A command that takes only --json. Null means help.
+fn parseJson(topic: Topic, rest: []const []const u8, problem: *Problem) Error!?bool {
+    problem.topic = topic;
+    var json = false;
+    for (rest) |arg| {
+        if (isHelp(arg)) return null;
+        if (!eql(u8, arg, "--json")) {
+            problem.message = "Unknown option.";
+            return error.InvalidArguments;
+        }
+        json = true;
+    }
+    return json;
 }
 
 fn parseRender(rest: []const []const u8, problem: *Problem) Error!Command {
@@ -252,6 +352,30 @@ test "view takes one file" {
     try expectParse(.{ .help = .view }, &.{ "view", "--help" });
     try expectProblem(.view, "view needs a FILE.", &.{"view"});
     try expectProblem(.view, "Unknown option.", &.{ "view", "a.html", "--json" });
+}
+
+test "open takes one file" {
+    try expectParse(.{ .open = "a.html" }, &.{ "open", "a.html" });
+    try expectParse(.{ .help = .open }, &.{ "open", "-h" });
+    try expectProblem(.open, "open needs a FILE.", &.{"open"});
+}
+
+test "setup, status and remove take only --json" {
+    try expectParse(.{ .setup = false }, &.{"setup"});
+    try expectParse(.{ .setup = true }, &.{ "setup", "--json" });
+    try expectParse(.{ .status = true }, &.{ "status", "--json" });
+    try expectParse(.{ .remove = false }, &.{"remove"});
+    try expectParse(.{ .help = .remove }, &.{ "remove", "--help" });
+    try expectProblem(.setup, "Unknown option.", &.{ "setup", "--force" });
+    try expectProblem(.status, "Unknown option.", &.{ "status", "extra" });
+}
+
+test "skill has one subcommand" {
+    try expectParse(.skill_show, &.{ "skill", "show" });
+    try expectParse(.{ .help = .skill }, &.{ "skill", "--help" });
+    try expectProblem(.skill, "skill needs the word show.", &.{"skill"});
+    try expectProblem(.skill, "skill needs the word show.", &.{ "skill", "setup" });
+    try expectProblem(.skill, "skill needs the word show.", &.{ "skill", "show", "extra" });
 }
 
 test "render reads its options in any order" {

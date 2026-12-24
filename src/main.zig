@@ -3,6 +3,7 @@
 const std = @import("std");
 const cli = @import("cli.zig");
 const render = @import("render.zig");
+const rex = @import("rex.zig");
 const view = @import("view.zig");
 const version = @import("build_options").version;
 
@@ -84,6 +85,11 @@ fn run(ctx: *const Context, command: cli.Command) !void {
         .help => |topic| try ctx.out.writeAll(topic.usage()),
         .version => try ctx.out.writeAll(version ++ "\n"),
         .view => |file| try view.run(ctx, file),
+        .open => |file| try rex.open(ctx, file),
+        .setup => |json| try rex.setup(ctx, json),
+        .status => |json| try rex.status(ctx, json),
+        .remove => |json| try rex.remove(ctx, json),
+        .skill_show => try ctx.out.writeAll(@embedFile("assets/SKILL.md")),
         .render => |options| try renderPng(ctx, options),
         .text => |options| try printText(ctx, options),
     }
@@ -124,6 +130,7 @@ fn printText(ctx: *const Context, options: cli.Text) !void {
 test {
     _ = cli;
     _ = render;
+    _ = rex;
     _ = view;
     _ = @import("input.zig");
     _ = @import("kitty.zig");

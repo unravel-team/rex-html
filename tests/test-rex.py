@@ -6,7 +6,7 @@
   test-rex.py EXECUTABLE FIXTURE_DIR
 
 The script starts a Rex server of its own on a socket in a temporary
-directory, with an empty configuration file. It never reads the Rex
+directory. Its configuration is the one that rex-html setup writes there. It never reads the Rex
 configuration of the user and never touches a running Rex session. No Rex
 app is attached, so the script proves what the pane holds, not its pixels.
 """
@@ -42,6 +42,8 @@ class Lab:
         # No REX_ variable of the caller may point a command at a live server.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("REX_")}
         self.env["REX_SERVER"] = self.socket
+        # The action starts "rex-html" by name, so the server must find it.
+        self.env["PATH"] = os.path.dirname(exe) + os.pathsep + self.env["PATH"]
         self.server = None
 
     def call(self, *args, check=True):
@@ -54,13 +56,23 @@ class Lab:
     def api(self, method, payload):
         return json.loads(self.call("api", "call", method, json.dumps(payload)) or "{}")
 
+    def setup(self):
+        """Run rex-html setup on the configuration of the private server.
+        This runs the real `rex config check`."""
+        env = dict(self.env, XDG_CONFIG_HOME=os.path.join(self.root, "config"))
+        done = subprocess.run([self.exe, "setup", "--json"], capture_output=True, text=True, timeout=60, env=env)
+        if done.returncode != 0:
+            fail("rex-html setup failed: %s" % done.stderr.strip())
+        report = json.loads(done.stdout)
+        self.config = os.path.join(report["directory"], "init.lua")
+        if report["status"] != "installed" or not os.path.exists(self.config):
+            fail("rex-html setup printed %r" % done.stdout)
+
     def start(self):
-        config = os.path.join(self.root, "init.lua")
-        open(config, "w").close()
         log = open(os.path.join(self.root, "server.log"), "w")
         self.server = subprocess.Popen(
             [self.rex, "server", "run", "--listen", self.socket, "--state-dir", os.path.join(self.root, "state"),
-             "--config", config, "--restore=false"],
+             "--config", self.config, "--restore=false"],
             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=self.env)
         deadline = time.time() + 15
         while "terminal.shell" not in self.call("block", "types", check=False):
@@ -330,6 +342,74 @@ def test_page_changes(lab):
     test_quit(pane)
 
 
+def blocks_of(lab, session):
+    view = lab.api("session.view", {"session_id": session})
+    return [block["block_id"] for window in view["windows"] for layer in window["layers"] for block in layer["blocks"]]
+
+
+def test_action(lab, fixtures):
+    """The html_open action that setup installed opens a split with the viewer."""
+    listed = lab.call("actions")
+    if "html_open" not in listed:
+        fail("the server does not offer html_open: %r" % listed[:300])
+    if "html_open" in lab.call("keymap", check=False):
+        fail("setup bound a key to html_open")
+    # A pane that only waits. Its directory is the fixture directory.
+    created = json.loads(lab.call("new", "action", "--shell=none", "--cwd", fixtures, "--json", "--", "/bin/cat"))
+    session, anchor = created["session_id"], created["initial_windows"][0]["block_ids"][0]
+    Pane(lab, session, anchor)
+
+    def run_action(path):
+        done = subprocess.run([lab.rex, "-S", lab.socket, "--autostart=false", "do", "html_open", "-s", session, "-b", anchor,
+                               "--args", json.dumps({"path": path}), "--json"],
+                              capture_output=True, text=True, timeout=30, env=lab.env)
+        return done
+
+    done = run_action(os.path.join(fixtures, "table.html"))
+    if done.returncode != 0:
+        fail("html_open failed: %s" % done.stderr.strip())
+    opened = [block for block in blocks_of(lab, session) if block != anchor]
+    if len(opened) != 1 or opened[0] not in done.stdout:
+        fail("html_open made the blocks %r and printed %r" % (opened, done.stdout))
+    pane = Pane(lab, session, opened[0])
+    pane.wait("the action shows the page", lambda s: len(s.rows) == ROWS - 1 and s.status.startswith("table.html"))
+    test_quit(pane)
+
+    # A relative path starts at the directory of the pane.
+    done = run_action("other.html")
+    if done.returncode != 0:
+        fail("html_open with a relative path failed: %s" % done.stderr.strip())
+    opened = [block for block in blocks_of(lab, session) if block != anchor]
+    pane = Pane(lab, session, opened[0])
+    pane.wait("the action shows the relative file", lambda s: s.status.startswith("other.html"))
+    test_quit(pane)
+
+    done = run_action(os.path.join(fixtures, "missing.html"))
+    if done.returncode == 0 or "there is no file" not in done.stderr:
+        fail("html_open with a missing file gave %r %r" % (done.returncode, done.stderr))
+    if [block for block in blocks_of(lab, session) if block != anchor]:
+        fail("html_open opened a pane for a missing file")
+
+
+def test_open(lab, fixtures):
+    """In a Rex pane, rex-html open shows the page in a split beside it."""
+    created = json.loads(lab.call("new", "open", "--shell=none", "--keep-open", "--cwd", fixtures, "--json", "--",
+                                  lab.exe, "open", "table.html"))
+    session, first = created["session_id"], created["initial_windows"][0]["block_ids"][0]
+    Pane(lab, session, first)
+    deadline = time.time() + 10
+    while len(blocks_of(lab, session)) < 2:
+        if time.time() > deadline:
+            fail("rex-html open made no split. The pane shows %r" % lab.call("capture", "-s", session, "-b", first, check=False))
+        time.sleep(0.1)
+    said = lab.call("capture", "-s", session, "-b", first)
+    if "Opened " + os.path.join(fixtures, "table.html") + " in a split" not in said.replace("\n", ""):
+        fail("rex-html open printed %r" % said)
+    pane = Pane(lab, session, [block for block in blocks_of(lab, session) if block != first][0])
+    pane.wait("open shows the page", lambda s: len(s.rows) == ROWS - 1 and s.status.startswith("table.html"))
+    test_quit(pane)
+
+
 def test_quit(pane):
     pane.key("q")
     deadline = time.time() + 5
@@ -343,6 +423,7 @@ def main():
     exe, fixtures = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     lab = Lab(exe)
     try:
+        lab.setup()
         lab.start()
         pane, first = test_placeholders(lab, fixtures)
         test_scroll(pane, first)
@@ -352,6 +433,8 @@ def main():
         test_quit(pane)
         test_reload(lab, fixtures)
         test_page_changes(lab)
+        test_action(lab, fixtures)
+        test_open(lab, fixtures)
     except AssertionError as error:
         sys.exit("test-rex: " + str(error))
     finally:

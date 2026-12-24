@@ -118,7 +118,7 @@ def test_failures(exe, fixtures, work):
     done = run(exe, "render", os.path.join(fixtures, "table.html"))
     expect(done.returncode == 2 and done.stdout == "", "render with no --out gave %r" % (done,))
     expect(done.stderr.startswith("render needs --out PNG.\nUsage: rex-html render"), "usage error printed %r" % done.stderr)
-    for command in ["view", "render", "text"]:
+    for command in ["view", "open", "render", "text", "setup", "status", "remove", "skill"]:
         done = run(exe, command, "--help")
         expect(done.returncode == 0 and done.stdout.startswith("Usage: rex-html " + command) and done.stderr == "",
                "%s --help gave %r" % (command, done))
@@ -264,6 +264,137 @@ def test_view_needs_graphics(exe, fixtures):
     expect(status == 1 and stderr.startswith(expected), "a terminal that refuses graphics gave %r %r" % (status, stderr))
 
 
+def test_setup(exe, work):
+    """setup, status and remove, with a stand-in for `rex config check`."""
+    tools, home = os.path.join(work, "setup-tools"), os.path.join(work, "home")
+    os.mkdir(tools)
+    verdict = os.path.join(work, "verdict")
+    with open(os.path.join(tools, "rex"), "w") as handle:
+        # Pass while the verdict file is absent. Fail when the file names
+        # "always", or when it names "action" and the action is installed.
+        handle.write('#!/bin/sh\necho "$*" >> "%s.calls"\nfor last; do :; done\n'
+                     'if [ -f "%s" ]; then case "$(cat "%s")" in\n'
+                     '  always) echo "init.lua:1: broken" >&2; exit 1;;\n'
+                     '  action) if grep -q rex_html "$last"; then echo "rex_html.lua:3: bad action" >&2; exit 1; fi;;\n'
+                     'esac; fi\nexit 0\n' % (verdict, verdict, verdict))
+    os.chmod(os.path.join(tools, "rex"), 0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("REX_") and k != "XDG_CONFIG_HOME"}
+    env.update(HOME=home, PATH=tools + os.pathsep + "/usr/bin:/bin")
+    directory = os.path.join(home, ".config", "rex")
+    init, action = os.path.join(directory, "init.lua"), os.path.join(directory, "rex_html.lua")
+    line = 'require("rex_html")  -- added by rex-html setup\n'
+
+    def tool(*args, **more):
+        return subprocess.run([exe, *args], capture_output=True, text=True, timeout=60, env=dict(env, **more))
+
+    def read(path):
+        with open(path) as handle:
+            return handle.read()
+
+    def write(path, text):
+        with open(path, "w") as handle:
+            handle.write(text)
+
+    done = tool("status", "--json")
+    expect(json.loads(done.stdout) == {"status": "not_installed", "directory": directory, "action_file": "missing", "init_line": False},
+           "status before setup printed %r" % (done,))
+    expect(not os.path.exists(directory), "status created the configuration directory")
+
+    done = tool("setup")
+    expect(done.returncode == 0 and done.stderr == "", "setup failed: %r" % (done,))
+    expect(done.stdout.startswith("Wrote %s\nAdded one line to %s\n" % (action, init)) and "rex config reload" in done.stdout,
+           "setup printed %r" % done.stdout)
+    expect(read(init) == line, "setup wrote init.lua as %r" % read(init))
+    expect(read(action).startswith("-- Installed by rex-html setup.") and 'name = "html_open"' in read(action), "rex_html.lua content")
+    expect("rex.bind(" not in read(action).replace("--   rex.bind(", ""), "the action file binds a key")
+    expect(read(verdict + ".calls").splitlines() == ["--autostart=false config check " + init], "setup ran %r" % read(verdict + ".calls"))
+    expect(json.loads(tool("status", "--json").stdout)["status"] == "installed", "status after setup")
+    expect("The action html_open is installed." in tool("status").stdout, "status text after setup")
+
+    # A second setup changes nothing. An old action file is replaced.
+    write(action, "-- Installed by rex-html setup. An older version.\n")
+    expect(json.loads(tool("status", "--json").stdout) == {"status": "incomplete", "directory": directory, "action_file": "outdated", "init_line": True}, "status with an old action file")
+    done = tool("setup", "--json")
+    expect(json.loads(done.stdout) == {"status": "installed", "directory": directory, "action": "html_open", "changed_init": False}, "second setup printed %r" % (done,))
+    expect(read(init) == line and 'name = "html_open"' in read(action), "second setup changed the files")
+
+    done = tool("remove", "--json")
+    expect(json.loads(done.stdout) == {"status": "removed", "directory": directory, "removed_file": True, "changed_init": True}, "remove printed %r" % (done,))
+    expect(read(init) == "" and not os.path.exists(action), "remove left %r" % read(init))
+    expect(tool("remove").stdout == "Nothing to remove.\n", "a second remove")
+
+    # The lines of the user stay, with and without a final newline.
+    for own in ['rex.bind("cmd+d", "pane.split")\n-- mine\n', 'rex.bind("cmd+d", "pane.split")']:
+        write(init, own)
+        expect(tool("setup").returncode == 0, "setup with an init.lua of the user")
+        expect(read(init) == own.rstrip("\n") + "\n" + line, "setup wrote %r" % read(init))
+        expect(tool("remove").returncode == 0, "remove with an init.lua of the user")
+        expect(read(init) == own.rstrip("\n") + "\n", "remove left %r" % read(init))
+
+    # A configuration that is broken before setup: nothing changes.
+    own = "broken(\n"
+    write(init, own)
+    write(verdict, "always")
+    done = tool("setup")
+    expect(done.returncode == 1 and done.stdout == "" and "Nothing changed." in done.stderr and "init.lua:1: broken" in done.stderr, "setup on a broken configuration gave %r" % (done,))
+    expect(read(init) == own and not os.path.exists(action), "setup changed a broken configuration")
+
+    # A check that fails only with the action: both files go back.
+    own = "-- mine\n"
+    write(init, own)
+    write(verdict, "action")
+    done = tool("setup")
+    expect(done.returncode == 1 and "Both files are back as they were." in done.stderr and "bad action" in done.stderr, "setup with a failing check gave %r" % (done,))
+    expect(read(init) == own and not os.path.exists(action), "setup did not restore the files")
+    os.remove(verdict)
+    write(action, "-- Installed by rex-html setup. An older version.\n")
+    write(init, own + line)
+    expect(tool("setup").returncode == 0, "setup with nothing to add to init.lua")
+    expect(read(init) == own + line and 'name = "html_open"' in read(action), "setup with the line in place")
+
+    # A file that rex-html did not write stays.
+    write(action, "-- my own module\n")
+    done = tool("setup")
+    expect(done.returncode == 1 and "rex-html did not write it" in done.stderr and read(action) == "-- my own module\n", "setup over a foreign file gave %r" % (done,))
+    expect(json.loads(tool("status", "--json").stdout)["action_file"] == "foreign", "status with a foreign file")
+    done = tool("remove", "--json")
+    expect(json.loads(done.stdout)["removed_file"] is False and read(action) == "-- my own module\n" and read(init) == own, "remove with a foreign file gave %r" % (done,))
+    os.remove(action)
+
+    # An init.lua that is a link belongs to another tool.
+    real = os.path.join(work, "dotfiles-init.lua")
+    write(real, own)
+    os.remove(init)
+    os.symlink(real, init)
+    done = tool("setup")
+    expect(done.returncode == 1 and "is a link" in done.stderr and 'require("rex_html")' in done.stderr, "setup on a linked init.lua gave %r" % (done,))
+    expect(read(real) == own and not os.path.exists(action), "setup wrote through a link")
+    os.remove(init)
+
+    # REX_CONFIG and XDG_CONFIG_HOME move the configuration, as in Rex.
+    other = os.path.join(work, "xdg")
+    expect(json.loads(tool("status", "--json", XDG_CONFIG_HOME=other).stdout)["directory"] == os.path.join(other, "rex"), "XDG_CONFIG_HOME")
+    expect(json.loads(tool("status", "--json", XDG_CONFIG_HOME=other, REX_CONFIG=os.path.join(work, "custom", "my.lua")).stdout)["directory"] == os.path.join(work, "custom"), "REX_CONFIG")
+    done = tool("setup", REX_CONFIG=os.path.join(work, "custom", "my.lua"))
+    expect(done.returncode == 0 and read(os.path.join(work, "custom", "my.lua")) == line and os.path.exists(os.path.join(work, "custom", "rex_html.lua")), "setup with REX_CONFIG gave %r" % (done,))
+
+    # Without rex, setup changes nothing.
+    done = tool("setup", PATH="/usr/bin:/bin", XDG_CONFIG_HOME=os.path.join(work, "norex"))
+    expect(done.returncode == 1 and done.stderr.startswith("rex-html: rex is not on PATH."), "setup without rex gave %r" % (done,))
+
+
+def test_skill(exe):
+    done = run(exe, "skill", "show")
+    expect(done.returncode == 0 and done.stdout.startswith("---\nname: rex-html\n") and "rex-html render" in done.stdout, "skill show printed %r" % done.stdout[:80])
+    done = run(exe, "skill")
+    expect(done.returncode == 2 and done.stderr.startswith("skill needs the word show.\nUsage: rex-html skill show"), "skill gave %r" % (done,))
+    done = run(exe, "version")
+    expect(done.returncode == 0 and done.stdout == run(exe, "--version").stdout, "version and --version differ")
+    top = run(exe, "--help").stdout
+    for command in ["view", "open", "render", "text", "setup", "status", "remove", "skill show", "version"]:
+        expect("\n  " + command in top, "the help does not list %r" % command)
+
+
 def main():
     exe, fixtures = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     with tempfile.TemporaryDirectory(prefix="rex-html-test-") as work:
@@ -272,6 +403,8 @@ def main():
         test_failures(exe, fixtures, work)
         test_view_needs_graphics(exe, fixtures)
         test_view_opens_outside(exe, fixtures, work)
+        test_setup(exe, work)
+        test_skill(exe)
 
 
 if __name__ == "__main__":
