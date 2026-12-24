@@ -93,6 +93,11 @@ class Pane:
     def key(self, *keys):
         self.lab.call("send-key", "-s", self.session, "-b", self.block, *keys)
 
+    def click(self, column, row):
+        """Press the left button on a cell. Cells count from zero."""
+        payload = {"x": column, "y": row, "button": "left", "action": "press"}
+        self.lab.api("block.event", dict(self.target, event={"type": "mouse", "payload": payload}))
+
     def type(self, text):
         self.lab.call("send", "-s", self.session, "-b", self.block, text)
 
@@ -230,10 +235,36 @@ def test_find(pane):
     pane.wait("g goes to the top", lambda s: s.rows and s.rows[0][1] == 0)
 
 
+def test_links(pane):
+    # The link to #section is a box at 200 to 248 pixels. Cell row 13 is
+    # the pixels 208 to 224. The target is at 2400 pixels, which is page
+    # row 150: row 5 of the sixth tile.
+    pane.click(5, 13)
+    pane.wait("a click on a link to #section scrolls", lambda s: s.rows and s.rows[0][1] == 150 % (ROWS - 1) and "94%" in s.status)
+    pane.key("g")
+    pane.wait("g goes to the top", lambda s: s.rows and s.rows[0][1] == 0)
+    # A click beside the link does nothing.
+    pane.click(60, 13)
+    time.sleep(0.4)
+    if pane.screen().rows[0][1] != 0:
+        fail("a click on empty space moved the page")
+    # The link to other.html#notes is at 700 pixels. Scroll 30 rows down,
+    # so that it is at cell row 14. Its target is at 1200 pixels, row 75.
+    for _ in range(10):
+        pane.key("j")
+    pane.wait("j scrolls ten times", lambda s: s.rows and s.rows[0][1] == 30 % (ROWS - 1))
+    pane.click(5, 14)
+    pane.wait("a click on a link to a local file loads it", lambda s: s.status.startswith("other.html") and s.rows and s.rows[0][1] == 75 % (ROWS - 1))
+    # The link back is at 1300 pixels: 100 pixels below the top, cell row 6.
+    pane.click(5, 6)
+    pane.wait("a link with no fragment opens the top of the file", lambda s: s.status.startswith("table.html  0%") and s.rows and s.rows[0][1] == 0)
+
+
 def shorter(source, height):
-    """The fixture page, cut to `height` pixels."""
-    return (source.replace("height: 3000px", "height: %dpx" % height)
-            .replace("top: 2400px", "top: 250px").replace("top: 2900px", "top: 350px"))
+    """The fixture page, cut to `height` pixels: each box that is lower
+    moves up to 100 pixels from the top."""
+    source = source.replace("height: 3000px", "height: %dpx" % height)
+    return re.sub(r"top: (\d+)px", lambda m: m[0] if int(m[1]) + 150 <= height else "top: 100px", source)
 
 
 def test_reload(lab, fixtures):
@@ -308,6 +339,7 @@ def main():
         test_scroll(pane, first)
         test_zoom(pane)
         test_find(pane)
+        test_links(pane)
         test_quit(pane)
         test_reload(lab, fixtures)
         test_page_changes(lab)

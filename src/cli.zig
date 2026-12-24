@@ -45,9 +45,12 @@ pub const Topic = enum {
             \\  n, N           Go to the next and to the previous match.
             \\  Escape         Remove the find marks.
             \\  r              Load the file again.
+            \\  o              Open the file in the default browser.
             \\  q              Close the viewer.
             \\
-            \\The mouse wheel scrolls.
+            \\The mouse wheel scrolls. A click follows a link: a link in the page
+            \\scrolls, a link to a local HTML file loads it, and any other link
+            \\opens outside the pane.
             \\The viewer loads the file again when the file changes.
             \\
             \\Options:

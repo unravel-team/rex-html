@@ -48,11 +48,13 @@ pub fn run(ctx: *const Context, file: []const u8) !void {
     };
     defer viewer.page.close();
     // The alternate screen keeps the shell text. Mouse mode 1000 reports
-    // clicks and the wheel. Mode 1006 allows large coordinates.
+    // clicks and the wheel. Mode 1006 allows large coordinates. Mode 1016
+    // reports positions in pixels, for terminals that have it.
     terminal.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h") catch {};
+    if (viewer.pixel_mouse) terminal.write("\x1b[?1016h") catch {};
     defer {
         viewer.dropTiles();
-        terminal.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l") catch {};
+        terminal.write("\x1b[?1016l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l") catch {};
         terminal.leave();
     }
     viewer.page.load(path) catch return ctx.fail("cannot load {s}: {s}", .{ path, viewer.page.message() });
@@ -67,6 +69,21 @@ pub fn run(ctx: *const Context, file: []const u8) !void {
 
 const Action = enum { none, redraw, quit };
 
+fn isHtml(path: []const u8) bool {
+    for ([_][]const u8{ ".html", ".htm", ".xhtml" }) |ending| {
+        if (std.ascii.endsWithIgnoreCase(path, ending)) return true;
+    }
+    return false;
+}
+
+test isHtml {
+    try std.testing.expect(isHtml("/a/b.html"));
+    try std.testing.expect(isHtml("/a/B.HTM"));
+    try std.testing.expect(isHtml("page.xhtml"));
+    try std.testing.expect(!isHtml("/a/paper.pdf"));
+    try std.testing.expect(!isHtml("/a/html"));
+}
+
 const Viewer = struct {
     ctx: *const Context,
     terminal: *const term.Terminal,
@@ -80,6 +97,8 @@ const Viewer = struct {
     rows: u32 = 23,
     cell_width: u32 = default_cell.width,
     cell_height: u32 = default_cell.height,
+    /// True when mouse reports give pixels. False when they give cells.
+    pixel_mouse: bool = false,
 
     /// The page height in cell rows, and the page row at the top of the pane.
     total_rows: u32 = 0,
@@ -143,7 +162,7 @@ const Viewer = struct {
     /// Ask the terminal what it can do. False when it has no Kitty graphics.
     fn probe(v: *Viewer) bool {
         // Each terminal answers the last query, so the wait ends early.
-        v.terminal.write(kitty.query ++ "\x1b[16t\x1b[c") catch return false;
+        v.terminal.write(kitty.query ++ "\x1b[16t\x1b[?1016$p\x1b[c") catch return false;
         var graphics = false;
         var buffer: [128]u8 = undefined;
         var waited: u32 = 0;
@@ -154,6 +173,9 @@ const Viewer = struct {
             while (v.parser.next(false)) |event| switch (event) {
                 .graphics => |ok| graphics = ok,
                 .cell_size => |cell| v.setCell(cell.width, cell.height),
+                .mode => |mode| if (mode.number == 1016) {
+                    v.pixel_mouse = mode.known;
+                },
                 .device_attributes => break :wait,
                 else => {},
             };
@@ -262,6 +284,10 @@ const Viewer = struct {
                     v.entry.len = 0;
                     return .redraw;
                 },
+                'o' => {
+                    v.openOutside(v.path);
+                    return .redraw;
+                },
                 'n' => return v.nextMatch(1),
                 'N' => return v.nextMatch(-1),
                 'r' => {
@@ -295,6 +321,7 @@ const Viewer = struct {
             .mouse => |mouse| switch (mouse.kind) {
                 .wheel_down => return v.scrollBy(step_rows),
                 .wheel_up => return v.scrollBy(-step_rows),
+                .press => return v.click(mouse.x, mouse.y),
                 else => {},
             },
             .cell_size => |cell| if (cell.width != v.cell_width or cell.height != v.cell_height) {
@@ -305,6 +332,67 @@ const Viewer = struct {
             else => {},
         }
         return .none;
+    }
+
+    /// A click on the page. A link in the page scrolls to its target. A
+    /// link to a local HTML file loads that file. Any other link opens
+    /// outside the pane.
+    fn click(v: *Viewer, x: u32, y: u32) !Action {
+        // A report in cells names the cell. Use the middle of that cell.
+        const pane_x = if (v.pixel_mouse) x else (x -| 1) * v.cell_width + v.cell_width / 2;
+        const pane_y = if (v.pixel_mouse) y else (y -| 1) * v.cell_height + v.cell_height / 2;
+        if (pane_x >= v.columns * v.cell_width or pane_y >= v.rows * v.cell_height) return .none;
+        var arena: std.heap.ArenaAllocator = .init(v.ctx.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const args = try std.json.Stringify.valueAlloc(a, .{
+            .x = @as(f64, @floatFromInt(pane_x)) / v.page.zoom,
+            .y = @as(f64, @floatFromInt(v.top * v.cell_height + pane_y)) / v.page.zoom,
+        }, .{});
+        const Hit = struct { kind: []const u8, y: f64 = 0, path: []const u8 = "", fragment: []const u8 = "", url: []const u8 = "" };
+        const hit = try v.page.eval(Hit, a, "return __rexhtml.click(x, y)", try a.dupeSentinel(u8, args, 0));
+        if (std.mem.eql(u8, hit.kind, "anchor")) return v.scrollTo(v.rowOf(hit.y));
+        if (std.mem.eql(u8, hit.kind, "url")) {
+            v.openOutside(hit.url);
+        } else if (std.mem.eql(u8, hit.kind, "file")) {
+            if (isHtml(hit.path)) try v.follow(hit.path, hit.fragment) else v.openOutside(hit.path);
+        } else return .none;
+        return .redraw;
+    }
+
+    /// Show another local HTML file in place of this one.
+    fn follow(v: *Viewer, path: []const u8, fragment: []const u8) !void {
+        std.Io.Dir.cwd().access(v.ctx.io, path, .{}) catch {
+            v.note = "the link names a file that is not there";
+            return;
+        };
+        v.path = try v.ctx.a.dupeSentinel(u8, path, 0);
+        v.stamp = v.readStamp();
+        v.query.len = 0;
+        v.matches = 0;
+        v.top = 0;
+        try v.reload();
+        if (fragment.len == 0) return;
+        var arena: std.heap.ArenaAllocator = .init(v.ctx.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const args = try std.json.Stringify.valueAlloc(a, .{ .name = fragment }, .{});
+        if (try v.page.eval(?f64, a, "return __rexhtml.anchor(name)", try a.dupeSentinel(u8, args, 0))) |css_top| {
+            v.top = @min(v.rowOf(css_top), v.maxTop());
+        }
+    }
+
+    /// Open a file or a link in the default app. In a Rex pane, `rex open`
+    /// opens it on the machine of the person who looks at the pane.
+    fn openOutside(v: *Viewer, target: []const u8) void {
+        const gpa = v.ctx.gpa;
+        const in_rex = v.ctx.env.get("REX_BLOCK") != null;
+        const argv: []const []const u8 = if (in_rex) &.{ "rex", "open", target } else &.{ "open", target };
+        v.note = if (in_rex) "cannot open it: rex open failed" else "cannot open it: open failed";
+        const result = std.process.run(gpa, v.ctx.io, .{ .argv = argv }) catch return;
+        gpa.free(result.stdout);
+        gpa.free(result.stderr);
+        if (result.term.success()) v.note = "opened outside the pane";
     }
 
     /// Keys while the user types the text to find.
