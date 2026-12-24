@@ -179,8 +179,10 @@ int rh_snapshot(rh_view *view, int y, int height, unsigned char **png, size_t *l
     }
     CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
     CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
-    for (int done = 0; done < height; done += piece_rows) {
-      int rows = MIN(piece_rows, height - done);
+    // Rows below the end of the view stay white.
+    int available = MIN(height, (int)v.web.frame.size.height - y);
+    for (int done = 0; done < available; done += piece_rows) {
+      int rows = MIN(piece_rows, available - done);
       WKSnapshotConfiguration *config = [[WKSnapshotConfiguration alloc] init];
       config.rect = NSMakeRect(0, y + done, width, rows);
       config.snapshotWidth = @(width);

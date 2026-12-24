@@ -45,7 +45,7 @@ pub const Context = struct {
 
     /// Open a page, or explain why WebKit refused.
     pub fn load(ctx: *const Context, path: [:0]const u8, width: u32) !render.Page {
-        var page = render.Page.open(width) catch return ctx.fail("cannot start WebKit", .{});
+        var page = render.Page.open(width, render.default_view_height) catch return ctx.fail("cannot start WebKit", .{});
         errdefer page.close();
         page.load(path) catch return ctx.fail("cannot load {s}: {s}", .{ path, page.message() });
         return page;
@@ -94,6 +94,7 @@ fn renderPng(ctx: *const Context, options: cli.Render) !void {
     var page = try ctx.load(path, options.width);
     defer page.close();
     page.settle() catch return ctx.fail("cannot draw {s}: {s}", .{ path, page.message() });
+    page.fit() catch return ctx.fail("cannot draw {s}: {s}", .{ path, page.message() });
     const png = page.snapshot(ctx.a, 0, page.height) catch return ctx.fail("cannot draw {s}: {s}", .{ path, page.message() });
     Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = options.out, .data = png }) catch |err|
         return ctx.fail("cannot write {s}: {s}", .{ options.out, @errorName(err) });

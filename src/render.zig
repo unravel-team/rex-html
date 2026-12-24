@@ -21,21 +21,24 @@ extern fn rh_free(pointer: ?*anyopaque) void;
 const page_script = @embedFile("page.js");
 const load_seconds = 20.0;
 
-/// The height of the view before the page height is known.
-const first_height = 800;
+/// The view height for `render` and `text`, which have no pane.
+pub const default_view_height = 800;
 
 pub const Error = error{ WebKit, OutOfMemory };
 
 pub const Page = struct {
     view: *anyopaque,
     width: u32,
+    /// The height that the page sees as its window, before the view grows.
+    view_height: u32,
     zoom: f64 = 1,
-    /// The page height at the current width and zoom.
+    /// The page height at the current width and zoom. A page is never
+    /// shorter than its window, as in a browser.
     height: u32 = 0,
 
-    pub fn open(width: u32) Error!Page {
-        const view = rh_open(@intCast(width), first_height, page_script) orelse return error.WebKit;
-        return .{ .view = view, .width = width };
+    pub fn open(width: u32, view_height: u32) Error!Page {
+        const view = rh_open(@intCast(width), @intCast(view_height), page_script) orelse return error.WebKit;
+        return .{ .view = view, .width = width, .view_height = view_height };
     }
 
     pub fn close(page: *Page) void {
@@ -50,16 +53,17 @@ pub const Page = struct {
     /// Load a file and measure the page.
     pub fn load(page: *Page, path: [:0]const u8) Error!void {
         if (rh_load(page.view, path, load_seconds) != 0) return error.WebKit;
-        try page.layout(page.width, page.zoom);
+        try page.layout(page.width, page.view_height, page.zoom);
     }
 
-    /// Set the width and zoom, then make the view as tall as the page, so
-    /// that each part of the page can be drawn without scrolling.
-    pub fn layout(page: *Page, width: u32, zoom: f64) Error!void {
+    /// Set the window size and zoom, then make the view as tall as the
+    /// page, so that each part of the page can be drawn without scrolling.
+    pub fn layout(page: *Page, width: u32, view_height: u32, zoom: f64) Error!void {
         page.width = width;
+        page.view_height = view_height;
         page.zoom = zoom;
         rh_zoom(page.view, zoom);
-        rh_resize(page.view, @intCast(width), first_height);
+        rh_resize(page.view, @intCast(width), @intCast(view_height));
         var height = try page.measure();
         // A page that sizes itself from the view height can change when
         // the view grows. Measure one more time and stop.
@@ -67,6 +71,16 @@ pub const Page = struct {
         height = try page.measure();
         rh_resize(page.view, @intCast(width), @intCast(height));
         page.height = height;
+    }
+
+    /// Cut the empty space below a page that is shorter than its window.
+    /// A page reports its window height at least, so measure it in a
+    /// window of one pixel to find where the content ends.
+    pub fn fit(page: *Page) Error!void {
+        if (page.height > page.view_height) return;
+        rh_resize(page.view, @intCast(page.width), 1);
+        page.height = @min(try page.measure(), page.view_height);
+        rh_resize(page.view, @intCast(page.width), @intCast(page.height));
     }
 
     fn measure(page: *Page) Error!u32 {
@@ -86,7 +100,7 @@ pub const Page = struct {
             if (now == last) break;
             last = now;
         }
-        try page.layout(page.width, page.zoom);
+        try page.layout(page.width, page.view_height, page.zoom);
     }
 
     /// A counter that grows each time the page changes itself.
@@ -154,7 +168,7 @@ const fixture = "tests/fixtures/table.html";
 fn openFixture(a: Allocator, io: std.Io, width: u32) !Page {
     const path = try std.Io.Dir.cwd().realPathFileAlloc(io, fixture, a);
     defer a.free(path);
-    var page = try Page.open(width);
+    var page = try Page.open(width, default_view_height);
     errdefer page.close();
     try page.load(path);
     return page;
@@ -196,7 +210,7 @@ test "zoom makes the page taller and its boxes larger" {
     const a = std.testing.allocator;
     var page = try openFixture(a, std.testing.io, 1000);
     defer page.close();
-    try page.layout(1000, 2);
+    try page.layout(1000, default_view_height, 2);
     try std.testing.expectEqual(6000, page.height);
     const png = try page.snapshot(a, 0, 400);
     defer a.free(png);
@@ -233,4 +247,25 @@ test "the page script reads text, links and matches" {
     const match = try page.eval(f64, a, "return __rexhtml.show(1)", null);
     try std.testing.expect(match >= 2400 and match < 2430);
     try std.testing.expectEqual(0, try page.eval(u32, a, "return __rexhtml.find(q)", "{\"q\":\"absent\"}"));
+}
+
+test "a short page fills its window, and fit cuts it to its content" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "short.html", .data = "<!doctype html><body style='margin:0'><div style='height:120px;background:#ff0000'></div>" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "short.html", a);
+    defer a.free(path);
+    var page = try Page.open(400, 600);
+    defer page.close();
+    try page.load(path);
+    try std.testing.expectEqual(600, page.height);
+    try page.fit();
+    try std.testing.expectEqual(120, page.height);
+    const png = try page.snapshot(a, 0, page.height);
+    defer a.free(png);
+    const bitmap = try decodePng(a, png);
+    defer a.free(bitmap.rgba);
+    try std.testing.expectEqual(120, bitmap.height);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, bitmap.pixel(200, 119));
 }

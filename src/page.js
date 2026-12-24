@@ -7,12 +7,6 @@
 (() => {
   const rh = (window.__rexhtml = { changes: 0, ranges: [] });
 
-  // Count the changes that the page makes to itself, so that the viewer
-  // can draw a page again after its scripts change it.
-  new MutationObserver(() => {
-    rh.changes += 1;
-  }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
-
   rh.height = () => Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
 
   rh.text = () => ({ title: document.title, text: document.body ? document.body.innerText : "" });
@@ -107,5 +101,11 @@
     "::highlight(rexhtml-find){background-color:#ffe066;color:#000}" +
     "::highlight(rexhtml-current){background-color:#ff8c1a;color:#000}";
   document.documentElement.appendChild(style);
-  rh.changes = 0;
+
+  // Count the changes that the page makes to itself, so that the viewer
+  // can draw a page again after its scripts change it. The observer starts
+  // last, so it does not count the style element above.
+  new MutationObserver(() => {
+    rh.changes += 1;
+  }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
 })();

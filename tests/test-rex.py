@@ -175,6 +175,66 @@ def test_scroll(pane, first):
     pane.wait("the up arrow scrolls", lambda s: s.rows and s.rows[0][1] == 0)
 
 
+def shorter(source, height):
+    """The fixture page, cut to `height` pixels."""
+    return (source.replace("height: 3000px", "height: %dpx" % height)
+            .replace("top: 2400px", "top: 250px").replace("top: 2900px", "top: 350px"))
+
+
+def test_reload(lab, fixtures):
+    """A change of the file on disk shows in the pane within 2 seconds."""
+    page = os.path.join(lab.root, "live.html")
+    with open(os.path.join(fixtures, "table.html"), encoding="utf-8") as handle:
+        source = handle.read()
+    with open(page, "w", encoding="utf-8") as handle:
+        handle.write(source)
+    pane = lab.view("reload", page)
+    pane.wait("the viewer draws the page", lambda s: len(s.rows) == ROWS - 1)
+    pane.key("shift+g")
+    before = pane.wait("G goes to the bottom", lambda s: s.rows and s.rows[0][1] == 159 % (ROWS - 1))
+    # A page of 1000 pixels is 63 rows. The last screen then starts at row
+    # 34, which is row 5 of the second tile.
+    with open(page, "w", encoding="utf-8") as handle:
+        handle.write(shorter(source, 1000))
+    started = time.time()
+    after = pane.wait("the pane shows the changed file", lambda s: s.rows and s.rows[0][1] == 5, seconds=2.0)
+    took = time.time() - started
+    if took >= 2.0:
+        fail("the repaint took %.2f seconds" % took)
+    if {image for image, _, _ in after.rows} & {image for image, _, _ in before.rows}:
+        fail("the pane still shows pictures of the old file")
+    if "reloaded" not in after.status:
+        fail("status line after a reload is %r" % after.status)
+
+    # r loads the file again and keeps the scroll position.
+    pane.key("j")
+    pane.wait("a key clears the note", lambda s: "reloaded" not in s.status)
+    pane.key("r")
+    again = pane.wait("r reloads", lambda s: "reloaded" in s.status)
+    if again.rows[0][1] != 5:
+        fail("r moved the page to image row %d" % again.rows[0][1])
+
+    # A program that saves by rename replaces the file. The viewer follows.
+    spare = page + ".new"
+    with open(spare, "w", encoding="utf-8") as handle:
+        handle.write(shorter(source, 464))
+    os.replace(spare, page)
+    pane.wait("the pane shows the replaced file", lambda s: len(s.rows) == ROWS - 1 and "all" in s.status, seconds=2.0)
+    test_quit(pane)
+
+
+def test_page_changes(lab):
+    """A page that changes itself with a script is drawn again."""
+    page = os.path.join(lab.root, "grow.html")
+    with open(page, "w", encoding="utf-8") as handle:
+        handle.write("<!doctype html><body style='margin:0'><div id='box' style='height:160px'></div>"
+                     "<script>setTimeout(() => { document.getElementById('box').style.height = '1600px'; }, 800)</script>")
+    pane = lab.view("grow", page)
+    pane.wait("the short page shows", lambda s: len(s.rows) == ROWS - 1 and "all" in s.status, seconds=0.7)
+    pane.wait("the page grows", lambda s: len(s.rows) == ROWS - 1 and "0%" in s.status, seconds=3.0)
+    test_quit(pane)
+
+
 def test_quit(pane):
     pane.key("q")
     deadline = time.time() + 5
@@ -192,6 +252,8 @@ def main():
         pane, first = test_placeholders(lab, fixtures)
         test_scroll(pane, first)
         test_quit(pane)
+        test_reload(lab, fixtures)
+        test_page_changes(lab)
     except AssertionError as error:
         sys.exit("test-rex: " + str(error))
     finally:

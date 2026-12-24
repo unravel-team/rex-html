@@ -17,6 +17,8 @@ const Writer = std.Io.Writer;
 const step_rows = 3;
 /// Tiles that stay in the terminal. The pane shows two at most.
 const max_tiles = 6;
+/// How often the viewer looks for a changed file or a changed page.
+const watch_ms = 300;
 /// The cell size to assume when the terminal does not report one.
 const default_cell = .{ .width = 8, .height = 16 };
 /// A page at zoom 1 has text about as tall as a cell of this height.
@@ -34,7 +36,7 @@ pub fn run(ctx: *const Context, file: []const u8) !void {
         terminal.leave();
         return ctx.fail(no_graphics ++ "This terminal did not answer the Kitty graphics query.", .{});
     }
-    viewer.page = render.Page.open(viewer.columns * viewer.cell_width) catch {
+    viewer.page = render.Page.open(viewer.columns * viewer.cell_width, viewer.rows * viewer.cell_height) catch {
         terminal.leave();
         return ctx.fail("cannot start WebKit", .{});
     };
@@ -48,6 +50,7 @@ pub fn run(ctx: *const Context, file: []const u8) !void {
         terminal.leave();
     }
     viewer.page.load(path) catch return ctx.fail("cannot load {s}: {s}", .{ path, viewer.page.message() });
+    viewer.stamp = viewer.readStamp();
     viewer.loop() catch |err| switch (err) {
         error.WebKit => return ctx.fail("cannot draw {s}: {s}", .{ path, viewer.page.message() }),
         // The pane closed. There is no one to tell.
@@ -79,6 +82,20 @@ const Viewer = struct {
     /// Tile number to the image ID that the terminal holds for it.
     tiles: std.AutoArrayHashMapUnmanaged(u32, u24) = .empty,
     next_id: u24 = 1,
+
+    /// The state of the file and of the page when they were last drawn.
+    stamp: ?Stamp = null,
+    page_changes: i64 = 0,
+    watched_at: i64 = 0,
+    /// A short message on the status line. The next key clears it.
+    note: []const u8 = "",
+
+    /// What tells one version of a file from the next.
+    const Stamp = struct {
+        inode: std.Io.File.INode,
+        size: u64,
+        mtime: i96,
+    };
 
     /// Ask the terminal what it can do. False when it has no Kitty graphics.
     fn probe(v: *Viewer) bool {
@@ -137,14 +154,66 @@ const Viewer = struct {
                 try v.layout();
                 redraw = true;
             }
+            if (try v.watch()) redraw = true;
             if (redraw) try v.paint();
         }
     }
 
+    fn readStamp(v: *const Viewer) ?Stamp {
+        const stat = std.Io.Dir.cwd().statFile(v.ctx.io, v.path, .{}) catch return null;
+        return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime.nanoseconds };
+    }
+
+    /// Look for a new version of the file, and for changes that the page
+    /// made to itself. True when the pane must be drawn again.
+    fn watch(v: *Viewer) !bool {
+        const now: i64 = @intCast(@divFloor(std.Io.Timestamp.now(v.ctx.io, .awake).nanoseconds, std.time.ns_per_ms));
+        if (now - v.watched_at < watch_ms) return false;
+        v.watched_at = now;
+        // A program that saves a file can remove it for a moment. Keep the
+        // page until the file is back.
+        if (v.readStamp()) |stamp| {
+            if (v.stamp == null or !std.meta.eql(stamp, v.stamp.?)) {
+                v.stamp = stamp;
+                try v.reload();
+                v.note = "reloaded";
+                return true;
+            }
+        }
+        if (try v.page.changes() == v.page_changes) return false;
+        try v.layout();
+        return true;
+    }
+
+    /// Load the file again. The scroll position stays.
+    fn reload(v: *Viewer) !void {
+        v.page.load(v.path) catch |err| switch (err) {
+            error.WebKit => {
+                v.note = "cannot load the file";
+                return;
+            },
+            else => return err,
+        };
+        try v.layout();
+    }
+
     fn handle(v: *Viewer, event: input.Event) !Action {
+        if (v.note.len != 0 and (event == .char or event == .key)) {
+            v.note = "";
+            return if (try v.act(event) == .quit) .quit else .redraw;
+        }
+        return v.act(event);
+    }
+
+    fn act(v: *Viewer, event: input.Event) !Action {
         switch (event) {
             .char => |char| switch (char) {
                 'q' => return .quit,
+                'r' => {
+                    try v.reload();
+                    v.note = "reloaded";
+                    return .redraw;
+                },
                 'j' => return v.scrollBy(step_rows),
                 'k' => return v.scrollBy(-step_rows),
                 ' ' => return v.scrollBy(v.pageStep()),
@@ -202,7 +271,8 @@ const Viewer = struct {
     fn layout(v: *Viewer) !void {
         v.dropTiles();
         const zoom = @as(f64, @floatFromInt(v.cell_height)) / reference_cell_height;
-        try v.page.layout(v.columns * v.cell_width, zoom);
+        try v.page.layout(v.columns * v.cell_width, v.rows * v.cell_height, zoom);
+        v.page_changes = try v.page.changes();
         v.total_rows = (v.page.height + v.cell_height - 1) / v.cell_height;
         v.top = @min(v.top, v.maxTop());
     }
@@ -233,6 +303,7 @@ const Viewer = struct {
         } else {
             line.print(" {s}  {d}%", .{ name, @as(u64, v.top) * 100 / v.maxTop() }) catch {};
         }
+        if (v.note.len != 0) line.print("  {s}", .{v.note}) catch {};
         line.writeAll("  q quit") catch {};
         const text = line.buffered();
         const width = v.terminal.size().columns;
