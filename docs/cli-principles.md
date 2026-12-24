@@ -68,6 +68,13 @@ Write `feat` and `fix` subjects as release notes for users. Use `fix` for a bug 
 
 Test what users can observe, such as stdout, stderr, and exit status. If you add release archives, test their checksums against known files. Test installation and updates offline with a local release fixture. If you add PostgreSQL, test with a disposable cluster. Never run tests against a live store, a real release server, or the user's installed binary.
 
-## Scaffold status
+## Status of rex-html 0.1
 
-The scaffold still creates a local Git tag with `make release`. It does not produce release archives. The scaffold ships no skill commands. Its [README](../README.md#agent-skills-for-copied-cli-projects) describes real files in two agent directories, not the loader and link above.
+rex-html 0.1 follows these principles with four exceptions.
+
+- It builds for macOS on Apple Silicon only, because it draws pages with WebKit.
+- It has `skill show` only. It has no `skill setup`, `skill status` or `skill remove`.
+- It has no `update` command and no release notes.
+- `make release` writes the archive and `SHA256SUMS` to `dist/`. It does not tag or publish.
+
+[Design decisions](decisions.md) gives the reason for each choice.
