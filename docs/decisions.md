@@ -124,6 +124,14 @@ The brief for 0.1 names `skill show` only. `skill setup`, `skill status` and `sk
 0.1 builds for macOS on Apple Silicon. A Linux backend with a headless browser is a later step.
 `install.sh` refuses other systems.
 
+### 15. The release archive has the same bytes for the same commit
+
+The release build has no debug symbols. Those symbols hold the path of the checkout and the time of each object file in the Zig cache.
+`scripts/package.sh` gives each file in the archive the time of the HEAD commit and owner 0.
+It writes no gzip time stamp and no macOS extended attributes.
+A person who publishes can then build again and compare the SHA-256 with the one in the release.
+This is proven on one Mac, in one checkout. Another machine or another Zig cache path is not tested.
+
 ## What the tests prove
 
 `make test` needs WebKit and no Rex. It proves these items:

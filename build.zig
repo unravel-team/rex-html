@@ -15,6 +15,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        // Debug symbols name object files in the cache, with their times.
+        // A release without them has the same bytes on each build.
+        .strip = optimize != .debug,
     });
     module.addOptions("build_options", options);
     // WebKit has no C interface. One Objective-C file wraps it in C functions.

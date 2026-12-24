@@ -155,6 +155,7 @@ bin/rex-html --help
 The private server uses a temporary directory. It never reads your Rex configuration or your sessions.
 `make install` builds with the gates and copies `rex-html` to `~/.local/bin`.
 `make release` writes `dist/rex-html_VERSION_darwin_arm64.tar.gz` and `dist/SHA256SUMS`. It does not tag, push or publish.
+The same commit gives the same archive bytes on the same machine, so you can build again and compare the SHA-256.
 
 The version is `VERSION` plus the Git commit count, for example `0.1.12`.
 

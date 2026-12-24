@@ -25,7 +25,13 @@ trap 'rm -rf -- "$pack"' EXIT
 install -m 755 "$root/bin/rex-html" "$pack/rex-html"
 cp "$root/LICENSE" "$root/NOTICE" "$pack/"
 
+# The same commit gives the same archive bytes: commit time on each file,
+# owner 0, no gzip time stamp and no macOS extended attributes.
+stamp=$(TZ=UTC git -C "$root" log -1 --format=%cd --date=format-local:%Y%m%d%H%M.%S)
+TZ=UTC touch -t "$stamp" "$pack/rex-html" "$pack/LICENSE" "$pack/NOTICE"
+
 mkdir -p "$root/dist"
-tar -czf "$root/dist/$asset" -C "$pack" rex-html LICENSE NOTICE
+COPYFILE_DISABLE=1 /usr/bin/tar --format ustar --uid 0 --gid 0 --numeric-owner --no-xattrs --no-mac-metadata \
+	--options 'gzip:!timestamp' -czf "$root/dist/$asset" -C "$pack" rex-html LICENSE NOTICE
 (cd "$root/dist" && shasum -a 256 "$asset" >SHA256SUMS)
 echo "Wrote dist/$asset and dist/SHA256SUMS. Nothing is tagged, pushed or published."
