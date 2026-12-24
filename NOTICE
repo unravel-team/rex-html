@@ -1,0 +1,10 @@
+Third-party notices
+
+src/kitty.zig holds a list of 297 combining marks. The Kitty graphics
+protocol uses these marks as row and column numbers. The list is derived
+from UnicodeData.txt of Unicode 6.0.0 by the rule that the protocol names:
+each mark of class "Mn;230;NSM" that has no decomposition, less 19 marks
+that the protocol leaves out.
+Sources: https://www.unicode.org/Public/6.0.0/ucd/UnicodeData.txt and
+https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders
+License text: https://www.unicode.org/license.txt

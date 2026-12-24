@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Unravel.tech, Vedang Manerikar
+//
+// Command line rules. This file reads arguments and holds the help text.
+// It does no input or output.
+const std = @import("std");
+
+pub const default_width = 1200;
+
+pub const Topic = enum {
+    top,
+    render,
+    text,
+
+    pub fn usage(topic: Topic) []const u8 {
+        return switch (topic) {
+            .top =>
+            \\Usage: rex-html <command> [options]
+            \\
+            \\Show HTML files as pictures in a terminal that knows Kitty graphics.
+            \\
+            \\Commands:
+            \\  render FILE --out PNG   Write a PNG of the full page.
+            \\  text FILE               Print the visible text of the page.
+            \\  version                 Print the version.
+            \\
+            \\Options:
+            \\  -h, --help     Show help for rex-html or for one command.
+            \\  --version      Print the version.
+            \\
+            ,
+            .render =>
+            \\Usage: rex-html render FILE --out PNG [--width N] [--json]
+            \\
+            \\Write a PNG of the full page.
+            \\
+            \\Options:
+            \\  --out PNG      The file to write. Required.
+            \\  --width N      The page width in pixels. Default: 1200.
+            \\  --json         Print one JSON object: status, out, width, height.
+            \\  -h, --help     Show this help.
+            \\
+            ,
+            .text =>
+            \\Usage: rex-html text FILE [--json]
+            \\
+            \\Print the visible text of the page.
+            \\
+            \\Options:
+            \\  --json         Print one JSON object: status, title, text.
+            \\  -h, --help     Show this help.
+            \\
+            ,
+        };
+    }
+};
+
+pub const Render = struct {
+    file: []const u8,
+    out: []const u8,
+    width: u32 = default_width,
+    json: bool = false,
+};
+
+pub const Text = struct {
+    file: []const u8,
+    json: bool = false,
+};
+
+pub const Command = union(enum) {
+    help: Topic,
+    version,
+    render: Render,
+    text: Text,
+};
+
+/// Why `parse` failed: the command whose usage to show, and one line for
+/// the user.
+pub const Problem = struct {
+    topic: Topic = .top,
+    message: []const u8 = "Invalid arguments.",
+};
+
+pub const Error = error{InvalidArguments};
+
+const eql = std.mem.eql;
+
+fn isHelp(arg: []const u8) bool {
+    return eql(u8, arg, "--help") or eql(u8, arg, "-h");
+}
+
+pub fn parse(args: []const []const u8, problem: *Problem) Error!Command {
+    if (args.len == 0) return .{ .help = .top };
+    const name = args[0];
+    const rest = args[1..];
+    if (isHelp(name)) return if (rest.len == 0) .{ .help = .top } else error.InvalidArguments;
+    if (eql(u8, name, "--version") or eql(u8, name, "version")) {
+        return if (rest.len == 0) .version else error.InvalidArguments;
+    }
+    if (eql(u8, name, "render")) return parseRender(rest, problem);
+    if (eql(u8, name, "text")) return parseText(rest, problem);
+    problem.message = "Unknown command.";
+    return error.InvalidArguments;
+}
+
+/// The arguments of one command, read from left to right.
+const Args = struct {
+    rest: []const []const u8,
+    problem: *Problem,
+    file: ?[]const u8 = null,
+
+    fn next(args: *Args) ?[]const u8 {
+        if (args.rest.len == 0) return null;
+        defer args.rest = args.rest[1..];
+        return args.rest[0];
+    }
+
+    /// The value that follows an option such as `--out`.
+    fn value(args: *Args, message: []const u8) Error![]const u8 {
+        const text = args.next() orelse return args.fail(message);
+        if (text.len == 0) return args.fail(message);
+        return text;
+    }
+
+    /// Keep the one FILE argument. Refuse unknown options and a second file.
+    fn positional(args: *Args, arg: []const u8) Error!void {
+        if (arg.len == 0 or arg[0] == '-') return args.fail("Unknown option.");
+        if (args.file != null) return args.fail("Give one FILE only.");
+        args.file = arg;
+    }
+
+    fn fail(args: *Args, message: []const u8) Error {
+        args.problem.message = message;
+        return error.InvalidArguments;
+    }
+};
+
+fn parseRender(rest: []const []const u8, problem: *Problem) Error!Command {
+    problem.topic = .render;
+    var args: Args = .{ .rest = rest, .problem = problem };
+    var out: ?[]const u8 = null;
+    var width: u32 = default_width;
+    var json = false;
+    while (args.next()) |arg| {
+        if (isHelp(arg)) return .{ .help = .render };
+        if (eql(u8, arg, "--json")) {
+            json = true;
+        } else if (eql(u8, arg, "--out")) {
+            out = try args.value("--out needs a file name.");
+        } else if (eql(u8, arg, "--width")) {
+            const text = try args.value("--width needs a number of pixels.");
+            width = std.fmt.parseInt(u32, text, 10) catch 0;
+            if (width < 100 or width > 10000) return args.fail("--width must be from 100 to 10000.");
+        } else try args.positional(arg);
+    }
+    return .{ .render = .{
+        .file = args.file orelse return args.fail("render needs a FILE."),
+        .out = out orelse return args.fail("render needs --out PNG."),
+        .width = width,
+        .json = json,
+    } };
+}
+
+fn parseText(rest: []const []const u8, problem: *Problem) Error!Command {
+    problem.topic = .text;
+    var args: Args = .{ .rest = rest, .problem = problem };
+    var json = false;
+    while (args.next()) |arg| {
+        if (isHelp(arg)) return .{ .help = .text };
+        if (eql(u8, arg, "--json")) json = true else try args.positional(arg);
+    }
+    return .{ .text = .{ .file = args.file orelse return args.fail("text needs a FILE."), .json = json } };
+}
+
+fn expectParse(expected: Command, args: []const []const u8) !void {
+    var problem: Problem = .{};
+    try std.testing.expectEqualDeep(expected, try parse(args, &problem));
+}
+
+fn expectProblem(topic: Topic, message: []const u8, args: []const []const u8) !void {
+    var problem: Problem = .{};
+    try std.testing.expectError(error.InvalidArguments, parse(args, &problem));
+    try std.testing.expectEqual(topic, problem.topic);
+    try std.testing.expectEqualStrings(message, problem.message);
+}
+
+test "help is the default and each command has its own help" {
+    try expectParse(.{ .help = .top }, &.{});
+    try expectParse(.{ .help = .top }, &.{"--help"});
+    try expectParse(.{ .help = .top }, &.{"-h"});
+    try expectParse(.{ .help = .render }, &.{ "render", "--help" });
+    try expectParse(.{ .help = .text }, &.{ "text", "a.html", "-h" });
+}
+
+test "version has two forms and takes no arguments" {
+    try expectParse(.version, &.{"--version"});
+    try expectParse(.version, &.{"version"});
+    try expectProblem(.top, "Invalid arguments.", &.{ "--version", "extra" });
+    try expectProblem(.top, "Invalid arguments.", &.{ "--help", "--version" });
+}
+
+test "unknown commands and options are refused" {
+    try expectProblem(.top, "Unknown command.", &.{"--unknown"});
+    try expectProblem(.top, "Unknown command.", &.{""});
+    try expectProblem(.text, "Unknown option.", &.{ "text", "a.html", "--wide" });
+    try expectProblem(.text, "Give one FILE only.", &.{ "text", "a.html", "b.html" });
+}
+
+test "render reads its options in any order" {
+    try expectParse(.{ .render = .{ .file = "a.html", .out = "a.png" } }, &.{ "render", "a.html", "--out", "a.png" });
+    try expectParse(
+        .{ .render = .{ .file = "a.html", .out = "a.png", .width = 1000, .json = true } },
+        &.{ "render", "--json", "--width", "1000", "--out", "a.png", "a.html" },
+    );
+    try expectProblem(.render, "render needs a FILE.", &.{ "render", "--out", "a.png" });
+    try expectProblem(.render, "render needs --out PNG.", &.{ "render", "a.html" });
+    try expectProblem(.render, "--out needs a file name.", &.{ "render", "a.html", "--out" });
+    try expectProblem(.render, "--width must be from 100 to 10000.", &.{ "render", "a.html", "--out", "a.png", "--width", "wide" });
+    try expectProblem(.render, "--width must be from 100 to 10000.", &.{ "render", "a.html", "--out", "a.png", "--width", "99" });
+}
+
+test "text takes one file and an optional --json" {
+    try expectParse(.{ .text = .{ .file = "a.html" } }, &.{ "text", "a.html" });
+    try expectParse(.{ .text = .{ .file = "a.html", .json = true } }, &.{ "text", "--json", "a.html" });
+    try expectProblem(.text, "text needs a FILE.", &.{"text"});
+}

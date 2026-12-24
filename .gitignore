@@ -1,2 +1,7 @@
 .agents/plans
 .pi/subagents
+.zig-cache/
+zig-out/
+/bin/
+dist/
+__pycache__/
